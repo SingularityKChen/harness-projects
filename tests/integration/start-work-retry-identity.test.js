@@ -22,6 +22,7 @@ import '../fixtures/resolution-preflight.mjs';
 
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { retiredPendingGitRecovery } from './local-git-fixture.js'
 
 import { CapabilityKey } from '@harness-projects/capabilities'
 import { chainEntityId, composeCore } from '@harness-projects/core'
@@ -234,7 +235,8 @@ test('身份：失败后重试只留下一条 has_worktree 关系与一个工作
   })
 
   fault.failing = false
-  const resumed = await core.commands.startWork({ ...REQUEST, workItemId, idempotencyKey: 'identity-2' })
+  const retired = await composeCore({ workspace: WORKSPACE, providers, clock: time.clock, pendingGitRecovery: retiredPendingGitRecovery })
+  const resumed = await retired.commands.startWork({ ...REQUEST, workItemId, idempotencyKey: 'identity-2' })
   assert.equal(resumed.status, ExecutionContextStatus.Ready, '租约过期后必须能接管把序列做完')
 
   const relations = await worktreeRelations(providers)

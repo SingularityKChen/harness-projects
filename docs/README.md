@@ -31,7 +31,8 @@
 
 | 计划 | 用途 |
 |---|---|
-| [2026-12-01-host-data-root-owner](exec-plan/completed/2026-12-01-host-data-root-owner.md) | #706 单根 Host owner/raw 写退休与可撤销证明，独立评审及真实 Windows/Node24 工程资格完成；#701 消费另审，最终合并待当前 head 门 |
+| [2026-12-01-host-data-root-owner](exec-plan/completed/2026-12-01-host-data-root-owner.md) | #706 单根 Host owner/raw 写退休与可撤销证明，独立评审及真实 Windows/Node24 工程资格完成；#706 已以 rebase 合入 91909be9；#701 消费另审 |
+| [2026-11-27-crash-left-pending-git-recovery](exec-plan/completed/2026-11-27-crash-left-pending-git-recovery.md) | #682 同 key pending Git 恢复：原意图耐久、Host 退休票据、事务撤销和孤儿 Git 收敛技术验收完成；最终发布门、#191/#683/#71 与安装态/R1 独立 |
 | [2026-11-27-multiproject-installed-acceptance](exec-plan/completed/2026-11-27-multiproject-installed-acceptance.md) | 多项目验收包及 Desktop 部分走查记录交付；完整人类复验/接受仍归 #694，#636 保持 OPEN |
 | [2026-11-27-canonical-checkout-symlink-root](exec-plan/completed/2026-11-27-canonical-checkout-symlink-root.md) | #340：canonical 检出默认根与根链接点名拒绝，含循环根诊断及回归；#338 保持独立 |
 | [2026-11-24-windows-worktree-removal](exec-plan/completed/2026-11-24-windows-worktree-removal.md) | Windows 原生工作树移除资格：`native-git` lane 内 9 条判别用例、真实 Windows 清理/拒绝/恢复证据与失败诊断修复（#681；Refs #138；test-only） |

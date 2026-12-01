@@ -78,7 +78,7 @@ export interface GitOutcome {
  * 钩子只决定**什么时候写**，写入本身仍然只有 `provision()` 一个调用方——provider 不落盘，
  * core 也不允许出现第二个写者。
  */
-export type RecordStep = (outcome: GitOutcome) => Promise<void>
+export type RecordStep = (outcome: GitOutcome, operation: 'createBranch' | 'createWorktree') => Promise<void>
 type BeforeExternalWrite = (operation: StartWorkExternalOperation) => Promise<void>
 
 /** 归一化后的 slug；`undefined` 表示这个 id 归一化之后为空（退化输入）。 */
@@ -162,7 +162,7 @@ function stepRecord(
 export async function provisionGit(
   context: CoreContext, request: StartWorkRequest, names: Names, contextId: ExecutionContextId,
   recordStep: RecordStep = async () => {}, frozenRoute?: DevelopmentRoute, beforeExternalWrite: BeforeExternalWrite = async () => {},
-  adopted?: AdoptedGitStep, resendPath?: string,
+  adopted?: AdoptedGitStep, retry?: GitIntent,
 ): Promise<GitOutcome> {
   const route = frozenRoute ?? await routeDevelopment(context, request.repositoryId, CapabilityKey.DevelopmentWorktreeCreate, 'write')
   if (!route.ok) return gitFailure(contextId, markFailed(beginWrite(names.path ?? names.worktreeKey), route.error), undefined, undefined)
@@ -174,9 +174,8 @@ export async function provisionGit(
   // 被对账采纳的分支身份**已经由认领事务写回记录**（D9/D14）：`decided` 这一条就是唯一来源，
   // 因此这里不需要第二份 adopted 分支实现——预检、branchName 拒绝与跳过 ensureBranch 都走同一条路径。
   const decided = recorded?.branchExternalId
-  // 工作树输入优先取**持久句柄**（认领事务写入的唯一来源）；absent 重发带回同一调用内对账用过的精确输入。
-  // 注意它**不是证据**：只用于本次重发、不写进记录——句柄仍只由 ack / 步骤回填产生。
-  const durablePath = recorded?.worktreeExternalId ?? resendPath
+  // 已确认句柄优先；absent 重发输入来自认领事务保留的 typed intent，但不冒充已存在的句柄。
+  const durablePath = recorded?.worktreeExternalId ?? (retry?.operation === 'createWorktree' ? retry.input.path : undefined)
   const intent: Names = durablePath === undefined ? names : { ...names, path: durablePath }
   // 调用方在重放时声明一个**不同**的分支名是**矛盾**，不是新输入：序列已经决定了身份，静默采纳新名字
   // 会让「报出去的身份」与「磁盘上的事实」分叉——工作树落在新名字上、而 `branchExternalId` 报的是旧名字，
@@ -204,7 +203,7 @@ export async function provisionGit(
   const prior = decided === undefined ? undefined : await branchProbe(provider, repository, decided)
   if (prior?.probe.error?.code === ProjectErrorCode.PermissionDenied) return gitFailure(contextId, markFailed(beginWrite(decided), prior.probe.error), bindingId, decided, undefined, recorded?.worktreeExternalId)
   const branch = decided === undefined
-    ? await ensureBranch(provider, repository, names.branch, beforeExternalWrite)
+    ? await ensureBranch(provider, repository, names.branch, beforeExternalWrite, retry?.operation === 'createBranch' ? retry.input : undefined)
     : {
       report: confirmWrite(markWriting(beginWrite(decided)), decided),
       ok: true, value: decided,
@@ -221,11 +220,11 @@ export async function provisionGit(
   // 工作树步**正常重跑**才能保证工作树真的在（PR #160 的 F1 教训）；幂等由稳定的实体身份提供，不由跳过提供。
   // 唯一的例外是同 key 对账已经用**持久句柄**读到「工作树在、且检出同一分支」：那时才采信对账证据并跳过它。
   // 回填必须携带记录里已有的工作树句柄：分支步回填写 `undefined` 会清掉认领事务刚写入的被采纳身份（F1b）。
-  await recordStep(stepRecord(contextId, branch.report, bindingId, branch.value, branch.headCommit, recorded?.worktreeExternalId))
+  await recordStep(stepRecord(contextId, branch.report, bindingId, branch.value, branch.headCommit, recorded?.worktreeExternalId), 'createBranch')
   const worktreeVersion = context.runtimeAccess.operationVersion(bindingId, CapabilityKey.DevelopmentWorktreeCreate, request.repositoryId)
   const worktree = adopted?.operation === 'createWorktree'
     ? { report: reportFor(WritePhase.Reconciled, { attemptedValue: adopted.value, lastKnownAuthoritative: adopted.value }, undefined), ok: true, value: adopted.value }
-    : await ensureWorktree(provider, repository, branch.value, intent, target.path, beforeExternalWrite)
+    : await ensureWorktree(provider, repository, branch.value, intent, target.path, beforeExternalWrite, retry?.operation === 'createWorktree' ? retry.input : undefined)
   if (!worktree.ok || worktree.value === undefined) {
     if (!worktree.failureKey && worktree.report.error?.code === ProjectErrorCode.PermissionDenied) context.runtimeAccess.observeOperation(bindingId, CapabilityKey.DevelopmentWorktreeCreate, request.repositoryId, true)
     return gitFailure(contextId, worktree.report, bindingId, branch.value, branch.headCommit, recorded?.worktreeExternalId)
@@ -237,17 +236,22 @@ export async function provisionGit(
     branchExternalId: branch.value, worktreeExternalId: worktree.value, branchHeadCommit: branch.headCommit,
   }
   // 工作树末步只回填句柄，状态仍是 Provisioning：Ready 要等调用方的最终事务把关系与账本一并提交；返回值的 Ready 只表示外部供应完成。
-  await recordStep({ ...done, status: ExecutionContextStatus.Provisioning })
+  await recordStep({ ...done, status: ExecutionContextStatus.Provisioning }, 'createWorktree')
   return done
 }
 
-async function ensureBranch(provider: Development, repository: ExternalObjectRef, name: string, before: BeforeExternalWrite): Promise<StepOutcome> {
+async function ensureBranch(provider: Development, repository: ExternalObjectRef, name: string, before: BeforeExternalWrite,
+  retryInput?: Extract<StartWorkExternalOperation, { operation: 'createBranch' }>['input'],
+): Promise<StepOutcome> {
   if (provider.createBranch === undefined) {
     return { report: markFailed(beginWrite(name), unsupportedCapability(CapabilityKey.DevelopmentBranchCreate)), ok: false, value: undefined }
   }
-  const base = await baseRef(provider, repository)
-  if (!base.ok) return { report: markFailed(beginWrite(name), base.error), ok: false, value: undefined, failureKey: CapabilityKey.DevelopmentRepositoryRead }
-  const input = { repository: { ...repository, url: undefined }, name, fromRef: base.value }
+  let input = retryInput
+  if (input === undefined) {
+    const base = await baseRef(provider, repository)
+    if (!base.ok) return { report: markFailed(beginWrite(name), base.error), ok: false, value: undefined, failureKey: CapabilityKey.DevelopmentRepositoryRead }
+    input = { repository: { ...repository, url: undefined }, name, fromRef: base.value }
+  }
   await before({ operation: 'createBranch', input })
   let result
   try { result = await provider.createBranch(structuredClone(input)) }
@@ -276,12 +280,13 @@ async function ensureBranch(provider: Development, repository: ExternalObjectRef
 
 async function ensureWorktree(
   provider: Development, repository: ExternalObjectRef, branch: string, names: Names, target: string | undefined, before: BeforeExternalWrite,
+  retryInput?: Extract<StartWorkExternalOperation, { operation: 'createWorktree' }>['input'],
 ): Promise<StepOutcome> {
   if (provider.createWorktree === undefined) {
     return { report: markFailed(beginWrite(target ?? names.worktreeKey), unsupportedCapability(CapabilityKey.DevelopmentWorktreeCreate)), ok: false, value: undefined }
   }
   const canonicalPath = target ?? names.path
-  const input = { repository: { ...repository, url: undefined }, worktreeKey: names.worktreeKey, branch, ...(canonicalPath === undefined ? {} : { path: canonicalPath }) }
+  const input = retryInput ?? { repository: { ...repository, url: undefined }, worktreeKey: names.worktreeKey, branch, ...(canonicalPath === undefined ? {} : { path: canonicalPath }) }
   await before({ operation: 'createWorktree', input })
   let result
   try { result = await provider.createWorktree(structuredClone(input)) }
@@ -382,12 +387,20 @@ export type GitReconcileOutcome =
 /** 被对账采纳的那一步：值就是已落地的身份，头提交只在分支步可得。 */
 export type AdoptedGitStep = Extract<GitReconcileOutcome, { kind: 'adopted' }>
 
-/** 只认「未决的 Git 创建步」：Start Work 的 unknown 行，intent 是两种 Git 创建之一。 */
-export function unknownGitIntent(attempt: MutationAttemptRecord): GitIntent | undefined {
+/**
+ * 只认「可对账的未决 Git 创建步」：intent 是两种 Git 创建之一，且槽位停在可恢复的未决形态——
+ * - 根 state `unknown`：settle 已提交的未决结论（#673 原路径）；
+ * - 根 state `pending` 且 intent.state `pending`：beforeExternal 已提交、外部写结果未知的崩溃残留（#682）。
+ *
+ * 两者共用同一只读对账与同一结论类型；崩溃残留的额外资格（租约过期、上下文仍在供应、跨步一致、
+ * 进程内无 owner）由 `start-work.ts` 的 `reconcileReplay` 判定，本函数只回答「这行的意图形状是否可对账」。
+ */
+export function recoverableGitIntent(attempt: MutationAttemptRecord): GitIntent | undefined {
   const intent = attempt.externalIntent
-  if (attempt.commandName !== 'startWork' || attempt.state !== 'unknown' || intent === undefined) return undefined
+  if (attempt.commandName !== 'startWork' || intent === undefined) return undefined
   if (intent.operation !== 'createBranch' && intent.operation !== 'createWorktree') return undefined
-  return intent
+  if (attempt.state === 'unknown') return intent
+  return attempt.state === 'pending' && intent.state === 'pending' ? intent : undefined
 }
 
 /** 报告面用的自然键：分支名 / 持久工作树句柄（没有句柄时退回稳定 key）。 */

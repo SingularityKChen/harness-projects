@@ -20,7 +20,7 @@ import { createSqliteStorage } from '@harness-projects/storage-sqlite'
 
 import {
   BINDING, LEASE_EXPIRED_MS, REPOSITORY_ID, controllableClock, coreContextFor, fixtureFor, git,
-  interruptAfterBranchStep, providerFor, registerWorkItem, repositoryRef, worktreePaths,
+  interruptAfterBranchStep, providerFor, registerWorkItem, repositoryRef, retiredPendingGitRecovery, worktreePaths,
 } from './local-git-fixture.js'
 
 /** 句柄可能相对、可能绝对：比较前统一规范化。断言的是「指向同一份工作树」这个不变量本身，
@@ -434,7 +434,7 @@ test('真实磁盘 + SQLite：认领提交后崩溃且默认根变化，同 key 
   const contextId = contextIdFor(workspaceId, request.workItemId, REPOSITORY_ID)
   assert.equal((await storage.getExecutionContext(contextId)).worktreeExternalId, originalPath, '认领事务必须原子持久化被采纳的工作树身份，不能只留在进程内')
   storage.close(); const reopened = createSqliteStorage(sqlitePath); t.after(() => { try { reopened.close() } catch {} })
-  const restarted = (await coreContextFor(fixture, { development: provider }, { storage: reopened, workspaceId, clock: clock.clock })).context
+  const restarted = (await coreContextFor(fixture, { development: provider }, { storage: reopened, workspaceId, clock: clock.clock, pendingGitRecovery: retiredPendingGitRecovery })).context
   defaultTarget = path.join(fixture.root, 'new-default')
   clock.advance(LEASE_EXPIRED_MS)
   const resumed = await startWork(restarted, request)

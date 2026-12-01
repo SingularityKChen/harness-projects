@@ -12,7 +12,7 @@ import {
 } from '@harness-projects/domain'
 import { gateCommand, resolveWriteTarget, toProjectError, unsupportedCapability } from './capabilities.ts'
 import { chainNode, worktreeEntityId } from './chain-facts.ts'
-import type { CoreContext } from './context.ts'
+import type { CoreContext, PendingGitRecoveryTicket } from './context.ts'
 import { START_WORK_ROUTE, registerRepository, routeDevelopment, selectDevelopment, type DevelopmentRoute } from './development-route.ts'
 import {
   StartWorkFallback, contextIdFor, contextRecord, fallbackOf, readyGap, reportForExisting, runIdFor, runStatusFor,
@@ -21,7 +21,7 @@ import {
 } from './execution-context.ts'
 import { runReadGate, validRunRef } from './execution-run.ts'
 import {
-  gitIntentKey, guardedDevelopmentReads, namesFor, namesProblem, outcomeOf, provisionGit, reconcileGitStep, unknownGitIntent,
+  gitIntentKey, guardedDevelopmentReads, namesFor, namesProblem, outcomeOf, provisionGit, reconcileGitStep, recoverableGitIntent,
   type AdoptedGitStep, type GitOutcome,
 } from './git-provisioning.ts'
 import { EdgeProvenance, asEntityId, recordEdges, type DiscoveredEdge, type RelationStore } from './relations.ts'
@@ -56,11 +56,12 @@ export async function startWork(context: CoreContext, input: StartWorkRequest): 
   const admissionEpoch = context.runtimeAccess.epoch
   const contextId = contextIdFor(context.workspaceId, request.workItemId, request.repositoryId)
   const replayed = await context.storage.findMutationAttempt(context.workspaceId, request.idempotencyKey)
+  const pendingTicket = replayed?.state === 'pending' ? capturePendingRecovery(context) : undefined
   const changed = await startTargetError(context, request.workItemId, admissionEpoch)
   if (changed) return startWorkUnavailable(changed)
   // 同 key 重放未决 Git 写之前先做一次只读对账（issue #191）：adopted / absent 走结论驱动续跑，
   // conflict / inconclusive 直接作为本次答复（零写入，保留既有句柄与状态）。
-  const resuming = replayed === undefined ? undefined : await reconcileReplay(context, contextId, request, replayed)
+  const resuming = replayed === undefined ? undefined : await reconcileReplay(context, contextId, request, replayed, pendingTicket)
   if (resuming !== undefined && 'result' in resuming) return admittedResult(context, admissionEpoch, request.workItemId, Promise.resolve(resuming.result))
   if (replayed !== undefined && resuming === undefined && !await safeResume(context, contextId, request, replayed)) return admittedResult(context, admissionEpoch, request.workItemId, replayRequest(context, contextId, request, replayed))
   // 只有没有 context 记录的新请求才预检、过能力门并 ack；已有记录（终态接管、过期续跑、在途、Ready）沿用原路径。
@@ -80,8 +81,9 @@ export async function startWork(context: CoreContext, input: StartWorkRequest): 
   }
   let claimed: Awaited<ReturnType<typeof claimContext>>
   try {
-    claimed = await claimContext(context, contextId, request, route, prepared?.register, admissionEpoch, resuming)
+    claimed = await claimContext(context, contextId, request, route, prepared?.register, admissionEpoch, resuming, pendingTicket)
   } catch (error) {
+    if (error instanceof PendingRecoveryInvalid) return admittedResult(context, admissionEpoch, request.workItemId, existingResult(context, contextId, undefined, false))
     if (error instanceof AdmissionInvalid) return startWorkUnavailable(error.failure)
     if (error instanceof GenerationExhausted) return conflictResult(projectError(ProjectErrorCode.Conflict, error.message))
     if (prepared === undefined) throw error // 已有记录（终态接管、过期续跑、在途、Ready）保持原行为：此前的尝试可能已经有过外部写入
@@ -102,18 +104,19 @@ export async function startWork(context: CoreContext, input: StartWorkRequest): 
   if (claimed.kind !== 'new' && claimed.kind !== 'resume') return admittedResult(context, admissionEpoch, request.workItemId, existingResult(context, contextId, undefined))
   // 本地结算故障只由 localWrite 转换；外部创建的 throw 在各调用点保留为 Unknown。
   const owners = activeOwners.get(context) ?? new Set<string>(); activeOwners.set(context, owners); owners.add(contextId)
-  return provision(context, request, contextId, claimed.route, claimed.generation, admissionEpoch, claimed.kind === 'resume', claimed.adopted, claimed.resendPath).catch(async (error) => {
+  return provision(context, request, contextId, claimed.route, claimed.generation, admissionEpoch, claimed.kind === 'resume', claimed.adopted, claimed.retry).catch(async (error) => {
     if (error instanceof AdmissionInvalid) {
       const saved = (await context.storage.getExecutionContext(contextId))!, failure = error.failure
+      const state = claimed.retry !== undefined ? 'unknown' : 'failed'
       const acked: GitOutcome = { contextId, report: beginWrite(undefined), ok: false, bindingId: claimed.route.binding.ref.bindingId,
         status: saved.status, branchExternalId: saved.branchExternalId, worktreeExternalId: saved.worktreeExternalId, branchHeadCommit: undefined }
       try {
         await localWrite(acked, () => owned(context, contextId, claimed.generation, async tx => {
           await tx.putExecutionContext({ ...saved, status: ExecutionContextStatus.Failed, provisioningStartedAt: undefined })
-          await writeReceipt(tx, context, request, 'failed', 'failed', failure.code)
+          await writeReceipt(tx, context, request, state, state, failure.code)
         }))
-        return { ...startWorkUnavailable(failure), executionContextId: contextId, status: ExecutionContextStatus.Failed,
-          branchExternalId: saved.branchExternalId, worktreeExternalId: saved.worktreeExternalId }
+        return toResult(reportFor(state === 'unknown' ? WritePhase.Unknown : WritePhase.Failed, beginWrite(undefined).values, failure),
+          outcomeOf({ ...acked, status: ExecutionContextStatus.Failed }), failure)
       } catch (failure) { error = failure }
     }
     if (error instanceof OwnerLost) return ownerLostResult(error)
@@ -122,6 +125,13 @@ export async function startWork(context: CoreContext, input: StartWorkRequest): 
   }).finally(() => owners.delete(contextId))
 }
 const activeOwners = new WeakMap<CoreContext, Set<string>>()
+class PendingRecoveryInvalid extends Error {}
+function currentPendingRecovery(ticket: PendingGitRecoveryTicket | undefined): boolean {
+  try { return ticket?.isCurrent() === true } catch { return false }
+}
+function capturePendingRecovery(context: CoreContext): PendingGitRecoveryTicket | undefined {
+  try { const ticket = context.pendingGitRecovery?.capture(); return currentPendingRecovery(ticket) ? ticket : undefined } catch { return undefined }
+}
 
 /** 显式 options 只验证当前声明，不清除实际写拒绝，也不触发供应或改写 settled receipt。 */
 export async function validateStartWork(context: CoreContext, workItemId: string): Promise<readonly { id: string; available: boolean; reason?: string }[]> {
@@ -180,33 +190,52 @@ async function replayRequest(context: CoreContext, contextId: ExecutionContextId
   const supplied = attempt.state === 'pending' && !unresolved(attempt) ? undefined : await createWriteLedger(context.storage).replay(context.workspaceId, request.idempotencyKey)
   return existingResult(context, contextId, supplied)
 }
-/** 同 key 重放携带的对账证据：采样行、被采纳的那一步（absent 为 undefined）、absent 重发的精确输入（`resendPath` 不落盘）与报告用自然键。 */
+/** 同 key 对账证据：采样行/记录、已采纳步骤、absent 待重发的原 typed intent 与报告自然键。 */
 type Resuming = {
-  readonly attempt: MutationAttemptRecord; readonly adopted: AdoptedGitStep | undefined
-  readonly resendPath: string | undefined; readonly key: string
+  readonly attempt: MutationAttemptRecord; readonly record: ExecutionContextRecord
+  readonly adopted: AdoptedGitStep | undefined
+  readonly retry: RecoverableGitIntent | undefined; readonly key: string
+}
+/** 可对账的未决 Git 创建步（与 `git-provisioning` 内部 `GitIntent` 同形；不在 core 公开层新增类型）。 */
+type RecoverableGitIntent = NonNullable<ReturnType<typeof recoverableGitIntent>>
+
+/** 崩溃残留的跨步一致性：该步之前已回填的上下文必须与持久 intent 的目标一致，否则没有对账证据。 */
+function stepConsistent(intent: RecoverableGitIntent, record: ExecutionContextRecord): boolean {
+  return intent.operation === 'createBranch'
+    ? record.branchExternalId === undefined
+    : record.branchExternalId === intent.input.branch && record.worktreeExternalId === undefined
 }
 
 /**
- * 同 key 重放的前置只读对账（issue #191）。只有「确实可能重放」的形态才探测：命令是 Start Work、
- * 根状态是 unknown、请求指纹一致、持久 Git intent 指向本上下文与当代 owner、上下文可续跑且没有 run、
- * 路由仍然解析到同一个 binding。任一不满足都返回 undefined，原有重放行为完全不变（在途、Ready、
- * 已结算、换请求指纹、路由已变都不探测）。
+ * 同 key 重放的前置只读对账（issue #191 / #682）。只有「确实可能重放」的形态才探测：命令是 Start Work、
+ * 槽位是可对账的未决 Git 创建步、请求指纹一致、持久 Git intent 指向本上下文与当代 owner、上下文可续跑
+ * 且没有 run、路由仍然解析到同一个 binding。任一不满足都返回 undefined，原有重放行为完全不变（在途、
+ * Ready、已结算、换请求指纹、路由已变都不探测）。
+ *
+ * pending 额外要求 Host 的可撤销退休票据、供应态且租约过期、已回填步骤与持久 intent 一致。
+ * activeOwners 只作额外 veto；新 CoreContext 的空 WeakMap 和时间都不授予恢复权限。
  *
  * 对账只改这一次的答复：conflict / inconclusive 用 `existingResult` 保留既有句柄与状态，零写入；
  * adopted / absent 作为续跑证据返回，由认领事务在同一条记录上继续。
  */
 async function reconcileReplay(
   context: CoreContext, contextId: ExecutionContextId, request: StartWorkRequest, attempt: MutationAttemptRecord,
+  pendingTicket: PendingGitRecoveryTicket | undefined,
 ): Promise<{ readonly result: StartWorkResult } | Resuming | undefined> {
-  const intent = unknownGitIntent(attempt)
+  const intent = recoverableGitIntent(attempt)
   if (intent === undefined || requestMismatch(context.workspaceId, request, attempt)) return undefined
-  const record = await context.storage.getExecutionContext(contextId)
-  if (record === undefined || !needsSupply(record, context.clock())) return undefined
+  // 进程内 owner 否决：主动否决恢复，而不是把「时间/进程内标志」当作外部已发生的证据。
+  if (activeOwners.get(context)?.has(contextId)) return undefined
+  const now = context.clock(), record = await context.storage.getExecutionContext(contextId)
+  if (record === undefined || !needsSupply(record, now)) return undefined
+  // pending 是 beforeExternal 已提交的崩溃残留：只有供应中的上下文与一致的已验证步骤才可采信。
+  if (attempt.state === 'pending' && (!currentPendingRecovery(pendingTicket) || record.status !== ExecutionContextStatus.Provisioning || !stepConsistent(intent, record))) return undefined
   if (await context.storage.getExecutionRun(runIdFor(contextId)) !== undefined) return undefined
   if (intent.contextId !== contextId || intent.ownerGeneration !== record.provisioningGeneration) return undefined
   const route = await selectDevelopment(context, request.repositoryId, START_WORK_ROUTE.anchor[0])
   if (!route.ok || route.binding.ref.bindingId !== attempt.bindingId) return undefined
   const outcome = await reconcileGitStep(context, route, intent)
+  if (attempt.state === 'pending' && !currentPendingRecovery(pendingTicket)) return undefined
   if (outcome.kind === 'conflict') {
     const report = reportFor(WritePhase.Conflict, { attemptedValue: outcome.attemptedValue, lastKnownAuthoritative: outcome.lastKnownAuthoritative }, outcome.error)
     return { result: await existingResult(context, contextId, report, false) }
@@ -215,10 +244,10 @@ async function reconcileReplay(
     const report = reportFor(WritePhase.Unknown, beginWrite(gitIntentKey(intent)).values, outcome.error)
     return { result: await existingResult(context, contextId, report, false) }
   }
-  // adopted / absent：把采样行、结论与被证明的精确输入交给认领事务；absent 只对 createWorktree 带回重发路径。
+  // absent 的原 typed intent 必须与新 owner 同事务耐久；再次崩溃后仍能对账原目标，不能只留内存路径。
   return {
-    attempt, adopted: outcome.kind === 'adopted' ? outcome : undefined,
-    resendPath: outcome.kind === 'absent' && intent.operation === 'createWorktree' ? intent.input.path : undefined,
+    attempt, record, adopted: outcome.kind === 'adopted' ? outcome : undefined,
+    retry: outcome.kind === 'absent' ? intent : undefined,
     key: gitIntentKey(intent),
   }
 }
@@ -399,7 +428,7 @@ async function registerParents(
   await tx.putEntity({ id: worktreeEntityId(context.workspaceId, request.repositoryId, request.workItemId), kind: EntityKind.Worktree })
 }
 
-/** 租约只允许无未决外部槽位的恢复；时间不能证明外部创建未发生。 */
+/** 租约只决定候选时机；退休票据与原意图对账分别证明 owner 可替代及外部目标，时间不能替代它们。 */
 const PROVISIONING_LEASE_MS = 30_000
 
 function leaseExpired(startedAt: string | undefined, now: string): boolean {
@@ -429,29 +458,37 @@ type Claim = { readonly kind: 'replay'; readonly attempt: MutationAttemptRecord 
   | { readonly kind: 'rejected'; readonly result: StartWorkResult }
   /** 已采样未决行 + 写门拒绝：整笔零写入，保留可恢复的 unknown（F2）。 */
   | { readonly kind: 'unsettled'; readonly error: ProjectError; readonly attemptedValue: string | undefined }
-  | { readonly kind: 'new' | 'resume'; readonly route: Extract<DevelopmentRoute, { ok: true }>; readonly generation: number; readonly adopted: AdoptedGitStep | undefined; readonly resendPath: string | undefined }
+  | { readonly kind: 'new' | 'resume'; readonly route: Extract<DevelopmentRoute, { ok: true }>; readonly generation: number; readonly adopted: AdoptedGitStep | undefined; readonly retry: RecoverableGitIntent | undefined }
   | { readonly kind: 'in-flight' | 'existing'; readonly route: DevelopmentRoute }
 async function claimContext(
   context: CoreContext, contextId: ExecutionContextId, request: StartWorkRequest, selected: Extract<DevelopmentRoute, { ok: true }>, register: Registration | undefined, admissionEpoch: number,
-  resuming: Resuming | undefined,
+  resuming: Resuming | undefined, pendingTicket: PendingGitRecoveryTicket | undefined,
 ): Promise<Claim> {
   const now = context.clock()
+  let recoveringPending = false, ticket = pendingTicket
   const claim = async (tx: StorageTransaction): Promise<Claim> => {
     const targetError = await startTargetError({ ...context, storage: tx }, request.workItemId)
     if (targetError !== undefined) return { kind: 'rejected', result: startWorkUnavailable(targetError) }
     const attempt = await tx.findMutationAttempt(context.workspaceId, request.idempotencyKey)
-    // 同 key 的未决证据行：只有当前行与对账采样的那一行**逐字相同**才跳过 replay，交给下面的认领事务覆盖旧槽位；
-    // 行已经变过（别的写者推进了它）就仍按原有重放语义处理。
-    const sampled = resuming !== undefined && attempt !== undefined && isDeepStrictEqual(attempt, resuming.attempt)
+    const existing = await tx.getExecutionContext(contextId)
+    if (attempt?.state !== 'unknown' && existing?.status === ExecutionContextStatus.Provisioning && needsSupply(existing, now)) {
+      recoveringPending = true; ticket ??= capturePendingRecovery(context)
+      if (activeOwners.get(context)?.has(contextId) || !currentPendingRecovery(ticket)) return attempt === undefined ? { kind: 'in-flight', route: selected } : { kind: 'replay', attempt }
+    }
+    // 同 key 的未决证据行：只有当前行**与对账采样的记录都逐字相同**才跳过 replay，交给下面的认领事务覆盖旧槽位。
+    // 行或记录任一被别的写者推进过（例如记录被改成 Ready / 推高代际），「对账证据」就不成立：完全回落到原有
+    // replay / safeResume / observe 语义——不采纳、不重发、不抛错，也不改写别的写者刚写下的记录（I3）。
+    const sampled = resuming !== undefined && attempt !== undefined && existing !== undefined
+      && isDeepStrictEqual(attempt, resuming.attempt) && isDeepStrictEqual(existing, resuming.record)
+    const evidence = sampled ? resuming : undefined
     if (attempt !== undefined && !sampled && !await safeResume(context, contextId, request, attempt, tx)) return { kind: 'replay', attempt }
     const source = { ...context, storage: tx }
     const current = await selectDevelopment(source, request.repositoryId, START_WORK_ROUTE.anchor[0])
     if (!current.ok || current.binding.ref.bindingId !== selected.binding.ref.bindingId) return { kind: 'conflict', error: bindingConflict('idempotency_target_changed') }
-    const existing = await tx.getExecutionContext(contextId)
     const run = existing === undefined ? undefined : await tx.getExecutionRun(runIdFor(contextId))
     const pending = await pendingClaim(context, tx, contextId, request, existing, run)
-    // 同 key 的证据行已经被对账采样：它由本次认领事务接管，不再走 observe（不同 key 的未决行仍 observe）。
-    if (pending !== undefined && !(resuming !== undefined && isDeepStrictEqual(pending, resuming.attempt))) {
+    // 同 key 的证据行（行与记录都未变）由本次认领事务接管，不再走 observe（不同 key 的未决行仍 observe）。
+    if (pending !== undefined && !(sampled && isDeepStrictEqual(pending, resuming?.attempt))) {
       if (requestMismatch(context.workspaceId, request, pending)) return { kind: 'conflict', error: bindingConflict('idempotency_request_mismatch') }
       if (unresolved(pending) || existing === undefined || !needsSupply(existing, now) || run !== undefined) return { kind: 'observe', attempt: pending }
       // 已知没有未决外部步骤与 run 的过期 owner 可安全续跑；完整 fingerprint 仍锁住原任务。
@@ -461,9 +498,9 @@ async function claimContext(
     const generation = supplying ? nextGeneration(existing) : existing?.provisioningGeneration
     const route = supplying ? await routeDevelopment(source, request.repositoryId, ...START_WORK_ROUTE.anchor) : current
     // 已采样未决行 + 写门拒绝：写能力是临时的，未决行仍可对账。原路径会把根写成 failed、推进代际并清句柄，
-    // 之后 unknownGitIntent 不再认它、pendingClaim 又永久阻挡——一次拒绝就锁死命令（F2）。此处整笔零写入：
+    // 之后 recoverableGitIntent 不再认它、pendingClaim 又永久阻挡——一次拒绝就锁死命令（F2）。此处整笔零写入：
     // 此前的语句全是读，返回即回滚/不提交任何契约事实；根、代际与未决行逐字保留，恢复后同 key 重新对账。
-    if (!route.ok && resuming !== undefined) return { kind: 'unsettled', error: route.error, attemptedValue: resuming.key }
+    if (!route.ok && evidence !== undefined) return { kind: 'unsettled', error: route.error, attemptedValue: evidence.key }
     if (pending !== undefined && pending.idempotencyKey !== request.idempotencyKey && supplying) await tx.putMutationAttempt({ ...pending, state: 'failed', errorCode: ProjectErrorCode.Conflict })
     if (!route.ok) {
       if (existing === undefined) return { kind: 'rejected', result: startWorkUnavailable(route.error) }
@@ -476,16 +513,19 @@ async function claimContext(
       if (attempt !== undefined) await writeReceipt(tx, context, request, 'failed', undefined, route.error.code)
       return { kind: 'rejected', result: toResult(report, outcomeOf(git), route.error) }
     }
-    await createWriteLedger(tx).record({ workspaceId: context.workspaceId, bindingId: selected.binding.ref.bindingId, commandName: 'startWork', idempotencyKey: request.idempotencyKey,
+    if (evidence?.retry !== undefined) {
+      await tx.putMutationAttempt({ ...evidence.attempt, state: 'pending', errorCode: undefined,
+        externalIntent: externalIntentSnapshot({ ...evidence.retry, ownerGeneration: generation!, state: 'pending' }) })
+    } else await createWriteLedger(tx).record({ workspaceId: context.workspaceId, bindingId: selected.binding.ref.bindingId, commandName: 'startWork', idempotencyKey: request.idempotencyKey,
       requestFingerprint: requestFingerprint(context.workspaceId, selected.binding.ref.bindingId, request), report: beginWrite(undefined) })
     // 被采纳的身份都是对账证明的事实：终态接管在同一认领事务里把分支身份与工作树句柄一并写回（F1a）；
     // 工作树句柄仍不由步骤回填以外的路径凭空产生，这里写的只是被对账 ack 证明已落地的那个值。
-    const adoptedBranch = resuming?.adopted?.operation === 'createBranch' ? resuming.adopted.value : undefined
-    const adoptedWorktree = resuming?.adopted?.operation === 'createWorktree' ? resuming.adopted.value : undefined
+    const adoptedBranch = evidence?.adopted?.operation === 'createBranch' ? evidence.adopted.value : undefined
+    const adoptedWorktree = evidence?.adopted?.operation === 'createWorktree' ? evidence.adopted.value : undefined
     if (existing === undefined) {
       await register?.(tx)
       await tx.putExecutionContext({ ...contextRecord(context, contextId, request, ExecutionContextStatus.Provisioning, undefined, undefined, now), provisioningGeneration: generation! })
-      return { kind: 'new', route, generation: generation!, adopted: undefined, resendPath: undefined }
+      return { kind: 'new', route, generation: generation!, adopted: undefined, retry: undefined }
     }
     // 终态可以被接管：一次失败不再把 (工作项, 仓库) 永久锁死。在此之前 `reportForExisting` 那句
     // 「需显式重试或关闭」是一条没有兑现的承诺——端口没有删除入口、`Closed` 没有写者，而
@@ -500,22 +540,29 @@ async function claimContext(
         ...(adoptedWorktree === undefined ? {} : { worktreeExternalId: adoptedWorktree }),
         status: ExecutionContextStatus.Provisioning, provisioningStartedAt: now, provisioningGeneration: generation!,
       })
-      return { kind: 'resume', route, generation: generation!, adopted: resuming?.adopted, resendPath: resuming?.resendPath }
+      return { kind: 'resume', route, generation: generation!, adopted: evidence?.adopted, retry: evidence?.retry }
     }
     if (existing.status !== ExecutionContextStatus.Provisioning) return { kind: 'existing', route }
     if (!leaseExpired(existing.provisioningStartedAt, now)) return { kind: 'in-flight', route }
-    // 过期 Provisioning 续跑只透传 absent 的精确输入；不写被采纳的工作树句柄（unknown 行归属终态接管分支，写在这里不可判别）。
-    await tx.putExecutionContext({ ...existing, ...(adoptedBranch === undefined ? {} : { branchExternalId: adoptedBranch }), provisioningStartedAt: now, provisioningGeneration: generation! })
-    return { kind: 'resume', route, generation: generation!, adopted: resuming?.adopted, resendPath: resuming?.resendPath }
+    // 过期 Provisioning 续跑：把对账证明的分支身份与工作树句柄一并写回同一事务（#673 D21 的 pending 对应面）。
+    // 采纳的 worktree 在认领提交后、工作树步回填前崩溃时句柄只在内存里；重启后默认目标漂移会产生第二份工作树，
+    // 所以句柄必须与认领同事务耐久。句柄来源仍是对账 ack 的等价证据；`has_worktree` 边仍只由成功结算写（I10）。
+    await tx.putExecutionContext({ ...existing,
+      ...(adoptedBranch === undefined ? {} : { branchExternalId: adoptedBranch }),
+      ...(adoptedWorktree === undefined ? {} : { worktreeExternalId: adoptedWorktree }),
+      provisioningStartedAt: now, provisioningGeneration: generation! })
+    return { kind: 'resume', route, generation: generation!, adopted: evidence?.adopted, retry: evidence?.retry }
   }
   return context.storage.transaction(async (tx) => {
     const result = await claim(tx)
     await assertAdmission({ ...context, storage: tx }, admissionEpoch, request.workItemId)
+    // 认领的线性化点：撤销必须在提交前抛错回滚，不能提交新代际后再补偿。
+    if (recoveringPending && !currentPendingRecovery(ticket)) throw new PendingRecoveryInvalid()
     return result
   })
 }
 
-async function provision(context: CoreContext, request: StartWorkRequest, contextId: ExecutionContextId, route: Extract<DevelopmentRoute, { ok: true }>, generation: number, admissionEpoch: number, resuming: boolean, adopted: AdoptedGitStep | undefined, resendPath: string | undefined): Promise<StartWorkResult> {
+async function provision(context: CoreContext, request: StartWorkRequest, contextId: ExecutionContextId, route: Extract<DevelopmentRoute, { ok: true }>, generation: number, admissionEpoch: number, resuming: boolean, adopted: AdoptedGitStep | undefined, retry: RecoverableGitIntent | undefined): Promise<StartWorkResult> {
   await checkOwner(context, contextId, generation)
   await assertAdmission(context, admissionEpoch, request.workItemId)
   const names = namesFor(request), accessEpoch = context.runtimeAccess.epoch
@@ -527,12 +574,12 @@ async function provision(context: CoreContext, request: StartWorkRequest, contex
   // 每一步成功后立刻回填：中断在两步之间时，重放跳过已完成的那一步（批次计划 D2）。两步写的都是 Provisioning，Ready 要等 `settle`。
   let git: GitOutcome
   try {
-    git = await provisionGit(context, request, names, contextId, async (outcome) => {
+    git = await provisionGit(context, request, names, contextId, async (outcome, operation) => {
       observed = outcome
       await localWrite(outcome, () => owned(context, contextId, generation, async (tx) => {
         await observeRun(tx)
         await saveContext(context, contextId, request, outcome.status, outcome.branchExternalId, outcome.worktreeExternalId, tx)
-        await writeReceipt(tx, context, request, 'pending', 'saved')
+        await writeReceipt(tx, context, request, 'pending', 'saved', undefined, operation)
       }))
     }, route, async (operation) => {
       const key = operation.operation === 'createBranch' ? CapabilityKey.DevelopmentBranchCreate : CapabilityKey.DevelopmentWorktreeCreate
@@ -546,7 +593,10 @@ async function provision(context: CoreContext, request: StartWorkRequest, contex
       if (changed) throw new AdmissionInvalid(changed)
       await validate()
       firstWrite = false
-    }, adopted, resendPath)
+    }, adopted, retry)
+    // Host 退休不代表其 Git 子进程已退；本次重发被拒也不能否定原调用将来落地。
+    if (!git.ok && retry !== undefined) git = { ...git,
+      report: reportFor(WritePhase.Unknown, git.report.values, git.report.error) }
     if (git.report.error?.code === ProjectErrorCode.PermissionDenied && !git.report.error.message.startsWith('permission 层拒绝 ')) {
       const error = projectError(ProjectErrorCode.PermissionDenied, operationDeniedReason(git.branchExternalId ? CapabilityKey.DevelopmentWorktreeCreate : CapabilityKey.DevelopmentBranchCreate))
       git = { ...git, report: reportFor(git.report.phase, git.report.values, error) }
@@ -576,18 +626,22 @@ function settle(context: CoreContext, request: StartWorkRequest, contextId: Exec
   })
 }
 
-async function writeReceipt(tx: StorageTransaction, context: CoreContext, request: StartWorkRequest, state: MutationAttemptRecord['state'], step?: MutationAttemptRecord['state'], errorCode?: ProjectErrorCode): Promise<void> {
+async function writeReceipt(tx: StorageTransaction, context: CoreContext, request: StartWorkRequest, state: MutationAttemptRecord['state'], step?: MutationAttemptRecord['state'], errorCode?: ProjectErrorCode, operation?: StartWorkExternalOperation['operation']): Promise<void> {
   const attempt = await tx.findMutationAttempt(context.workspaceId, request.idempotencyKey)
   if (attempt === undefined || requestMismatch(context.workspaceId, request, attempt)) throw new Error('Start Work admission receipt missing or changed')
   await tx.putMutationAttempt({ ...attempt, state, errorCode,
-    ...(step === undefined || attempt.externalIntent?.state !== 'pending' ? {} : { externalIntent: { ...attempt.externalIntent, state: step } }) })
+    ...(step === undefined || attempt.externalIntent?.state !== 'pending' || operation !== undefined && attempt.externalIntent.operation !== operation
+      ? {} : { externalIntent: { ...attempt.externalIntent, state: step } }) })
 }
 function beforeExternal(context: CoreContext, request: StartWorkRequest, contextId: ExecutionContextId, generation: number, operation: StartWorkExternalOperation, bindingId: ProviderBindingId, validate?: (tx: StorageTransaction) => Promise<void>, observeRun?: (tx: StorageTransaction) => Promise<void>): Promise<void> {
   return owned(context, contextId, generation, async (tx) => {
     await observeRun?.(tx)
     const attempt = await tx.findMutationAttempt(context.workspaceId, request.idempotencyKey)
-    if (attempt === undefined || requestMismatch(context.workspaceId, request, attempt) || unresolved(attempt)) throw new Error('Start Work intent cannot advance')
-    await tx.putMutationAttempt({ ...attempt, state: 'pending', externalIntent: externalIntentSnapshot({ ...operation, contextId, ownerGeneration: generation, bindingId, state: 'pending' }) })
+    const intent = externalIntentSnapshot({ ...operation, contextId, ownerGeneration: generation, bindingId, state: 'pending' })
+    // 只允许原子认领后、同代同输入的 pending 意图幂等续写；其它未决槽位仍不能推进。
+    if (attempt === undefined || requestMismatch(context.workspaceId, request, attempt)
+      || unresolved(attempt) && !(attempt.state === 'pending' && isDeepStrictEqual(attempt.externalIntent, intent))) throw new Error('Start Work intent cannot advance')
+    await tx.putMutationAttempt({ ...attempt, state: 'pending', externalIntent: intent })
     await validate?.(tx)
   })
 }
