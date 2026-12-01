@@ -1,4 +1,9 @@
 const READS = new Set<PropertyKey>(['describeCapabilities', 'getProject', 'getPlanningItem', 'listPlanningItems', 'listFieldDefinitions', 'listIterations'])
+const READ_ONLY = new Set<PropertyKey>([...READS, 'getIssueLinkTarget', 'listIssueDependencies', 'listIssueClosingLinks',
+  'getRepository', 'listBranches', 'getCommit', 'getChangeRequestByNativeIdentity', 'getChangeRequest', 'listChangeRequests',
+  'preflightWorktree', 'getWorktree', 'listAssignableUsers', 'getChangeRequestAssignees', 'getRun',
+  'listPipelineRuns', 'listChecks', 'listDeployments', 'listEnvironments', 'reconcile'])
+export type RawRun = <T>(run: () => T | PromiseLike<T>, write?: boolean) => T | PromiseLike<T>
 const MAX_TIMEOUT_MS = 2_147_483_647
 const timeoutError = () => Object.assign(new Error('Planning read deadline exceeded'), { name: 'PlanningReadTimeout' })
 
@@ -10,11 +15,11 @@ export async function drainUntil(tasks: readonly PromiseLike<unknown>[], deadlin
 }
 
 /** Host 内部等待边界：丢弃晚值、消费晚拒绝；写的中止以抛错交给 Core 保留不确定性。 */
-export function createPlanningLifetime(timeoutMs = 30_000) {
+export function createPlanningLifetime(timeoutMs = 30_000, rawRun: RawRun = (run) => run()) {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > MAX_TIMEOUT_MS) throw new RangeError('Planning read timeout is invalid')
   const controller = new AbortController(), signal = controller.signal
   const assertActive = (): void => { signal.throwIfAborted() }
-  const wait = <T>(run: () => T | PromiseLike<T>, deadline = Date.now() + timeoutMs): Promise<T> => {
+  const wait = <T>(run: () => T | PromiseLike<T>, deadline = Date.now() + timeoutMs, write = false): Promise<T> => {
     assertActive()
     const remaining = deadline - Date.now()
     if (remaining <= 0) return Promise.reject(timeoutError())
@@ -23,7 +28,7 @@ export function createPlanningLifetime(timeoutMs = 30_000) {
       const abort = (): void => { clean(); reject(signal.reason) }
       const timer = Number.isFinite(remaining) ? setTimeout(() => { clean(); reject(timeoutError()) }, remaining) : undefined
       signal.addEventListener('abort', abort, { once: true })
-      Promise.resolve().then(() => { assertActive(); return run() }).then(
+      Promise.resolve().then(() => { assertActive(); return rawRun(run, write) }).then(
         (value) => { clean(); if (signal.aborted) reject(signal.reason); else if (Date.now() >= deadline) reject(timeoutError()); else resolve(value) },
         (error: unknown) => { clean(); reject(error) },
       )
@@ -46,7 +51,7 @@ export function createPlanningLifetime(timeoutMs = 30_000) {
             } }
           }
           return value.apply(provider, args)
-        }, domain === 'planning' && READS.has(key) ? Date.now() + timeoutMs : Infinity)
+        }, domain === 'planning' && READS.has(key) ? Date.now() + timeoutMs : Infinity, !READ_ONLY.has(key))
         return (...args: unknown[]) => ({
           [Symbol.asyncIterator]() {
             assertActive()

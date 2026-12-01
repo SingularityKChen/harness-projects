@@ -105,6 +105,17 @@ push 后必须回读当前 PR head/base、CI、issue 关联和 review threads。
 
 ## 4. 当前队列
 
+### PR #706 → #701（2026-12-01，原生栈 #707）
+
+人类在本会话直接采纳“采用你优化后的方案1”：同 canonical 根单可写 Host，租约覆盖真实 raw 写生命周期，同 Host 多项目/多客户端保留，先交付独立前置能力再消费。该工程栈不写 Planning blocked-by/blocking，也不关闭 #191/#683 或替代 R1。
+
+| 位置 | PR / 交付 | 当前证据与下一道门 |
+|---|---|---|
+| 1（最终版本门） | #706 / Host owner 与可撤销 proof，Refs #682 | 冻结产品 f6b7875b 的完整独立 P0–P3 矩阵无发现、四项变异 KILLED/还原、实际 Windows 普通用户与 Node24 packed、完整 verify/CI 通过；初始 APPROVE 为 6130932992。计划已在合并前归档，父任务整理文档提交并最终 push 后须重新锁 head/base、checks/threads/批准、规模与实际 closingIssuesReferences=[]；不预写 merge 成功。 |
+| 2（消费验收） | #701 / 同 key pending 精确意图与 proof 消费，Refs #682 | 接合 #706 的真实产品/接口，完成原两 P1 的修复独立复评、真实 Host 屏障与当前 head CI；不可从前置通过推导 F2 关闭。#706 合入后在真实 main 上重新接合，再执行该层版本门。 |
+
+控制依据为 [Host owner 归档计划](../exec-plan/completed/2026-12-01-host-data-root-owner.md)、[#706 独立评审](../review/pr-706-mmp-review.md) 与[跨批记录](../review/2026-12-01-pr690-pr701-mmp-review.md)。仅 rebase merge；原生 stack 使用本文件既有服务端合并规则，CLI 不共享 worktree 本地 catalog 时由父任务在各 owner 检出操作 Git、用服务端 link 保持栈，不升级工具。每层最终 push 后回读，#706 文案已将 parser 误识别的否定关闭句改为 remain open，并以实际空关闭关联为准；#682/#191/#683 均保持 OPEN。
+
 ### PR #670 → #672；#671/#673 先修复（2026-11-22）
 
 人类在本评审会话点名四个 PR，授权无阻塞项修复、独立复评、归档、核对 issue 后 rebase 合并；有 P0/P1 的项交原实现会话修复再复审。顺序只用于工程接合，不建立 Planning 依赖。评审阶段新增各自记录与索引是人类直接要求，扩展原实现期文件白名单，不改变生产范围。

@@ -24,6 +24,7 @@ import { after, before, describe, it } from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 import vm from 'node:vm'
+import { spawnSync } from 'node:child_process'
 
 import { parse as parseYaml } from 'yaml'
 import { Context } from '@deepseek-ai/cordis'
@@ -267,6 +268,28 @@ describe('Harness 插件安装件契约', () => {
       await cp(packageDir, installedRoot, { recursive: true })
       hostText = await readFile(path.join(packageDir, 'lib/index.js'), 'utf8')
       await symlink(path.dirname(path.dirname(fileURLToPath(import.meta.resolve('@deepseek-ai/cordis/package.json')))), path.join(tmpRoot, 'host', 'node_modules', '@deepseek-ai'), process.platform === 'win32' ? 'junction' : 'dir')
+    })
+
+    it('packed Host owner lease rejects the second Host and reopens after release in the selected runtime', async (t) => {
+      const require = createRequire(path.join(tmpRoot, 'host', 'entry.cjs'))
+      const profile = await realpath(await mkdtemp(path.join(tmpRoot, 'owner-profile-')))
+      const result = spawnSync(process.env.HP_HOST_NODE ?? process.execPath, ['--input-type=module', '-e', `
+        import assert from 'node:assert/strict';
+        const plugin=await import(process.argv[1]);console.info=()=>{};
+        async function load(){const effects=[],services=new Map();await plugin.apply({
+          effect(run){effects.push(run())},provide(name,value){services.set(name,value);return()=>services.delete(name)},
+          typert:{register:()=>()=>{}},get:name=>name==='profileContext'?{dir:process.argv[2]}:undefined});
+          return{service:services.get('harnessProjects'),async dispose(){for(const stop of effects.splice(0).reverse())await stop()}}}
+        const first=await load();let second;
+        try{await assert.rejects(()=>load(),{code:'data_root_in_use',recoverable:true});await first.dispose();second=await load();
+          assert.equal((await second.service.getWorkspaceSetup()).workspace,null);
+          console.log(JSON.stringify({node:process.version,contended:true,reopened:true}));
+        }finally{await second?.dispose();await first.dispose()}
+      `, pathToFileURL(require.resolve(sourceManifest.name)).href, profile], { encoding: 'utf8', timeout: 30000 })
+      assert.equal(result.status, 0, result.stderr)
+      const evidence = JSON.parse(result.stdout.trim())
+      assert.equal(evidence.contended, true); assert.equal(evidence.reopened, true)
+      t.diagnostic(`packed Host owner runtime=${evidence.node}`)
     })
 
     it('装进 node_modules 后，包名、/package.json、/client 三个说明符都能解析', () => {

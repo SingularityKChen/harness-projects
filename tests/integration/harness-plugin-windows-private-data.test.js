@@ -6,6 +6,9 @@ import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promise
 import os from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
+import { once } from 'node:events'
+import { createInterface } from 'node:readline'
+import { createHostComposition } from '../../apps/harness-plugin/src/host-composition.ts'
 import { apply } from '../../apps/harness-plugin/src/host.ts'
 import { prepareWindowsProjectData } from '../../apps/harness-plugin/src/host-private-windows.ts'
 import { preparePrivateProjectData, preparePrivateWorktreeDirectories } from '../../apps/harness-plugin/src/host-private-data.ts'
@@ -119,7 +122,7 @@ test('native partial private data resumes by creating only the missing objects',
 })
 
 // Synthetic protocol/lifetime evidence only; native timing and ACL evidence are separate below.
-const silentLease = "let ready=false;require('node:readline').createInterface({input:process.stdin}).on('line',line=>{if(line==='close')process.exit();if(!ready){ready=true;process.stdout.write('private-windows-v1\\r\\n')}}).on('close',()=>process.exit())"
+const silentLease = "let phase=0;require('node:readline').createInterface({input:process.stdin}).on('line',line=>{if(line==='close')process.exit();if(phase<2)process.stdout.write(phase++===0?'private-windows-root-v1\\r\\n':'private-windows-v1\\r\\n')}).on('close',()=>process.exit())"
 async function syntheticLease(t, script, run, { cancelOnSpawn = false } = {}) {
   const profile = await mkdtemp(path.join(os.tmpdir(), 'windows-protocol-')), spawn = childProcess.spawn
   const platform = Object.getOwnPropertyDescriptor(process, 'platform'), system = process.env.SystemRoot, owner = new AbortController()
@@ -142,13 +145,13 @@ async function syntheticLease(t, script, run, { cancelOnSpawn = false } = {}) {
   }
 }
 test('synthetic Windows protocol refuses a second ready after admission', async (t) => {
-  await syntheticLease(t, "process.stdin.once('data',()=>{process.stdout.write('private-windows-v1\\r\\n');setTimeout(()=>process.stdout.write('private-windows-v1\\r\\n'),30)});process.stdin.on('end',()=>process.exit())", async (lease) => {
+  await syntheticLease(t, "let phase=0;require('node:readline').createInterface({input:process.stdin}).on('line',()=>{if(phase++===0)process.stdout.write('private-windows-root-v1\\r\\n');else if(phase===2){process.stdout.write('private-windows-v1\\r\\n');setTimeout(()=>process.stdout.write('private-windows-v1\\r\\n'),30)}}).on('close',()=>process.exit())", async (lease) => {
     const invalidated = await Promise.race([new Promise((resolve) => lease.signal.addEventListener('abort', () => resolve(true), { once: true })), new Promise((resolve) => setTimeout(() => resolve(false), 500))])
     assert.equal(invalidated, true)
   })
 })
 test('synthetic repeated legal directory responses each receive their own bounded output budget', async (t) => {
-  const script = "let ready=false;require('node:readline').createInterface({input:process.stdin}).on('line',line=>{if(line==='close')process.exit();process.stdout.write(ready?'private-windows-added-v1\\r\\n':'private-windows-v1\\r\\n');ready=true}).on('close',()=>process.exit())"
+  const script = "let phase=0;require('node:readline').createInterface({input:process.stdin}).on('line',line=>{if(line==='close')process.exit();process.stdout.write(phase++===0?'private-windows-root-v1\\r\\n':phase===2?'private-windows-v1\\r\\n':'private-windows-added-v1\\r\\n')}).on('close',()=>process.exit())"
   await syntheticLease(t, script, async (lease) => {
     for (let i = 0; i < 200; i++) await lease.assertDirectories(['worktrees', 'digest'])
     assert.equal(lease.signal.aborted, false)
@@ -208,7 +211,7 @@ test('synthetic helper death withdraws actual Host services and remote registrat
 })
 
 test('synthetic lease dispose kills a helper that ignores close within its deadline', async (t) => {
-  const script = "process.stdout.write('private-windows-v1\\r\\n');process.stdin.resume();process.stdin.on('data',()=>{});setInterval(()=>{},1000)"
+  const script = "let phase=0;require('node:readline').createInterface({input:process.stdin}).on('line',()=>{if(phase<2)process.stdout.write(phase++===0?'private-windows-root-v1\\r\\n':'private-windows-v1\\r\\n')});process.stdin.resume();setInterval(()=>{},1000)"
   await syntheticLease(t, script, async (lease, _owner, child) => {
     const started = Date.now()
     await lease.dispose(Date.now() + 300)
@@ -412,7 +415,7 @@ test('native Windows admission refuses a foreign-owned database even with otherw
 test('native Windows admission refuses unsafe objects without disclosing paths or mutating sentinels', { skip: process.platform !== 'win32' }, async (t) => {
   for (const kind of ['ancestor', 'direct-only', 'null', 'callback', 'inherit-only',
     'broad-profile', 'broad-root', 'broad-workspace.sqlite', 'broad-diagnostics.log', 'broad-workspace.sqlite-wal',
-    'broad-workspace.sqlite-shm', 'broad-workspace.sqlite-journal', 'broad-workspace-selection.json', 'junction-profile', 'junction-root', 'junction-selection', 'wrong-type', 'hardlink-db', 'hardlink-log', 'hardlink-sidecar', 'hardlink-selection']) {
+    'broad-workspace.sqlite-shm', 'broad-workspace.sqlite-journal', 'broad-workspace-selection.json', 'broad-host-owner.sqlite', 'junction-profile', 'junction-root', 'junction-selection', 'junction-owner', 'wrong-type', 'hardlink-db', 'hardlink-log', 'hardlink-sidecar', 'hardlink-selection', 'hardlink-owner']) {
     await t.test(kind, async (t) => {
       const f = await windowsFixture(t), original = await readFile(f.log)
       await corrupt(f, kind)
@@ -424,6 +427,33 @@ test('native Windows admission refuses unsafe objects without disclosing paths o
       if (!['junction-profile', 'junction-root', 'junction-selection'].includes(kind)) assert.deepEqual(await readFile(f.log), original)
     })
   }
+})
+
+test('Host owner: native Windows fixed-file privacy, cross-process exclusion and TerminateProcess release', { skip: process.platform !== 'win32' }, async (t) => {
+  const f = await windowsFixture(t), options = { dataPath: f.dataPath, rawProfile: f.profile, catalog: new Map(), resolveCredential: async () => undefined }
+  const busy = { code: 'data_root_in_use', recoverable: true }, file = path.join(f.root, 'host-owner.sqlite')
+  let host = await createHostComposition(options), child, exited = Promise.resolve()
+  try {
+    assert.equal(trustedAcl(inspectAcl(file), f.token.sid).protected, true)
+    await assert.rejects(() => createHostComposition(options), busy)
+    assert.equal(fs.statSync(file).size, 0)
+    await host.dispose()
+    const module = new URL('../../apps/harness-plugin/src/host-composition.ts', import.meta.url).href
+    child = childProcess.spawn(process.execPath, ['--input-type=module', '-e', `
+      import {createHostComposition} from ${JSON.stringify(module)};
+      const h=await createHostComposition({dataPath:process.argv[1],rawProfile:process.argv[2],catalog:new Map(),resolveCredential:async()=>undefined});
+      console.log('ready');process.stdin.once('data',async()=>{await h.dispose();process.exit()});
+    `, f.dataPath, f.profile], { stdio: ['pipe', 'pipe', 'pipe'] })
+    exited = once(child, 'close')
+    const lines = createInterface({ input: child.stdout })
+    let stderr = ''; child.stderr.on('data', value => { stderr += value })
+    assert.equal(await Promise.race([once(lines, 'line').then(([line]) => line), exited.then(() => { throw Error(stderr || 'owner child exited') })]), 'ready')
+    await assert.rejects(() => createHostComposition(options), busy)
+    child.kill('SIGKILL'); await exited
+    host = await createHostComposition(options)
+    assert.equal(fs.statSync(file).size, 0)
+    assert.equal(fs.existsSync(file + '-journal'), false)
+  } finally { if (child && child.exitCode === null && child.signalCode === null) child.kill(); await exited; await host.dispose() }
 })
 // #693：导航偏好是私有根固定文件；原生 Ensure 建立受保护形状，运行期只重写启动期 fd，重开保留字节。
 test('native selection preference is created protected, rewritten on its descriptor and preserved on reopen', { skip: process.platform !== 'win32' }, async (t) => {

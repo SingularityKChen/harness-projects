@@ -4,6 +4,7 @@ import { assertPrivateAcl } from './host-private-acl.ts'
 import { WORKSPACE_SELECTION_FILE } from './host-selection.ts'
 import { prepareWindowsProjectData } from './host-private-windows.ts'
 import { HostAuthorityError } from './remote.ts'
+import type { AcquireHostOwner, HostOwnerLease } from './host-owner-lease.ts'
 
 const ACL_STARTUP_BUDGET_MS = 3000
 const unavailable = () => new HostAuthorityError('Host project data is unavailable')
@@ -12,6 +13,7 @@ export interface PreparedPrivateData {
   readonly logFd: number
   /** 导航偏好文件 fd：启动期打开并校验，运行期只重写它（不按路径重开）。 */
   readonly selectionFd: number
+  readonly owner?: HostOwnerLease
   readonly lease?: Awaited<ReturnType<typeof prepareWindowsProjectData>>
 }
 
@@ -90,26 +92,29 @@ export async function assertPrivateDataParent(directory: string, signal?: AbortS
 }
 
 /** 只管理受信 Host 选定的插件根和固定文件；隔离其它 OS uid，不隔离同 uid 进程。 */
-export async function preparePrivateProjectData(dataPath: string, signal?: AbortSignal, rawProfile?: string): Promise<PreparedPrivateData> {
+export async function preparePrivateProjectData(dataPath: string, signal?: AbortSignal, rawProfile?: string, acquireOwner?: AcquireHostOwner): Promise<PreparedPrivateData> {
   if (process.platform === 'win32') {
     if (!rawProfile || dataPath !== rawProfile + path.sep + 'harness-projects' + path.sep + 'workspace.sqlite') throw unavailable()
-    const lease = await prepareWindowsProjectData(rawProfile, signal)
+    const lease = await prepareWindowsProjectData(rawProfile, signal, acquireOwner)
     // 原生 helper 已 Ensure 并校验该固定文件；这里只取一个持久 fd，运行期不按路径重开（与 logFd 同模式）。
     // 打开失败时回收已取得的 Node fd，再释放 helper lease；两者分别拥有资源。
     let selectionFd: number
     try { selectionFd = fs.openSync(path.join(lease.directory, WORKSPACE_SELECTION_FILE), fs.constants.O_RDWR | fs.constants.O_CREAT, 0o600) }
     catch (error) {
+      try { await lease.owner?.release() } catch { /* 继续释放 helper 与本次 fd，保留原准入错误。 */ }
       try { fs.closeSync(lease.logFd) } catch { /* 获取失败仍是权威错误；继续释放 helper。 */ }
       try { await lease.dispose() } catch { /* 不把清理原文带出安全边界。 */ }
       throw error instanceof HostAuthorityError ? error : unavailable()
     }
-    return { directory: lease.directory, logFd: lease.logFd, selectionFd, lease }
+    return { directory: lease.directory, logFd: lease.logFd, selectionFd, lease, ...(lease.owner ? { owner: lease.owner } : {}) }
   }
   let rootFd: number | undefined
+  let ownerLease: HostOwnerLease | undefined
   const files: number[] = []
   try {
     const owner = uid(), directory = path.dirname(dataPath), deadline = performance.now() + ACL_STARTUP_BUDGET_MS
     rootFd = await privateDirectory(directory, owner, deadline, signal)
+    ownerLease = await acquireOwner?.(directory, signal)
     const file = (location: string, create: boolean, append = false): number | undefined => {
       // 不打开已知 device/FIFO；nofollow + fstat 仍是最终判定，O_NONBLOCK 防止替换为 FIFO 后挂起。
       try { owned(fs.lstatSync(location), owner, false) }
@@ -133,7 +138,10 @@ export async function preparePrivateProjectData(dataPath: string, signal?: Abort
     }
     // 两个 fd 交给调用方；其余（含 sidecar）在 finally 关闭。
     files.splice(files.indexOf(selectionFd), 1)
-    return { directory, logFd: files.pop()!, selectionFd }
-  } catch { throw unavailable() }
+    return { directory, logFd: files.pop()!, selectionFd, ...(ownerLease ? { owner: ownerLease } : {}) }
+  } catch (error) {
+    try { await ownerLease?.release() } catch { /* finally 继续关闭本次 fd。 */ }
+    throw error instanceof HostAuthorityError ? error : unavailable()
+  }
   finally { for (const fd of files) fs.closeSync(fd); if (rootFd !== undefined) fs.closeSync(rootFd) }
 }

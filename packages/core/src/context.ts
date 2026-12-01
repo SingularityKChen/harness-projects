@@ -69,6 +69,16 @@ export interface CoreDiagnostics {
   readonly syncRoundFailed?: (error: unknown) => void
 }
 
+/** Host 签发的可撤销退休证明；同步复核根 owner、当前 assembly、raw 写静止与同一 write epoch。 */
+export interface PendingGitRecoveryTicket {
+  isCurrent(): boolean
+}
+
+/** 仅为 pending Git 恢复提供可信组合证明，不表示外部对象存在；缺失时不能授权接管。 */
+export interface PendingGitRecovery {
+  capture(): PendingGitRecoveryTicket | undefined
+}
+
 export interface CoreDeps {
   readonly workspace: CoreWorkspaceInput
   /** 唯一注入表；Storage 只经它的 `storage` 槽进入组合（#632）。 */
@@ -77,6 +87,7 @@ export interface CoreDeps {
   readonly ids?: IdFactory
   readonly policy?: Readonly<Partial<Record<CapabilityKey, AccessLevel>>>
   readonly diagnostics?: CoreDiagnostics
+  readonly pendingGitRecovery?: PendingGitRecovery
 }
 
 // ── 类型级自检：只被 `tsc --noEmit` 检查，运行时不产生任何代码。 ──
@@ -107,6 +118,7 @@ export interface CoreContext {
   readonly planningMappingOrigin: 'derived' | 'user' | undefined
   readonly planningFieldMapping: WorkspacePlanningFieldMapping | undefined
   readonly diagnostics: CoreDiagnostics | undefined
+  readonly pendingGitRecovery?: PendingGitRecovery
 }
 
 export interface CoreCommands {
@@ -175,6 +187,7 @@ export async function createContext(deps: CoreDeps): Promise<CoreContext | undef
     storage, workspaceId: workspace.id, runtimeAccess, get registry() { return runtimeAccess.registry },
     clock: deps.clock ?? (() => new Date().toISOString()),
     ids: deps.ids ?? defaultIdFactory, policy,
+    ...(deps.pendingGitRecovery === undefined ? {} : { pendingGitRecovery: deps.pendingGitRecovery }),
     projectRef: deps.workspace.project, projectTitle: undefined, planningFieldMapping, planningMappingOrigin: planningFieldMapping === undefined ? undefined : deps.workspace.planningMappingOrigin, diagnostics: deps.diagnostics,
   }
 }

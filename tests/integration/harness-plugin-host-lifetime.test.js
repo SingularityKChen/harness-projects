@@ -207,7 +207,11 @@ for (const phase of ['create', 'checkpoint', 'checkpoint-deadline', 'prompt']) t
     await within(disposal)
     if (promptSignal) assert.equal(promptSignal.aborted, true)
     const reopenBeforeLate = phase === 'create' || phase === 'checkpoint-deadline'
-    if (reopenBeforeLate) host = await createHostComposition(options)
+    if (phase !== 'checkpoint') {
+      let premature
+      try { await assert.rejects(async () => { premature = await createHostComposition(options) }, { code: 'data_root_in_use', recoverable: true }) }
+      finally { await premature?.dispose() }
+    }
     const beforeLate = checkpoints
     release.resolve(phase === 'create' ? { sessionId: 'late-session' } : { accepted: true })
     await pending.catch(() => undefined); await turn(); await turn()
@@ -220,7 +224,7 @@ for (const phase of ['create', 'checkpoint', 'checkpoint-deadline', 'prompt']) t
       if (phase === 'checkpoint-deadline') assert.equal(run, undefined, '超时关闭回滚尚未提交 checkpoint，保留原 intent')
       else if (phase !== 'create') { assert.equal(run.status, 'unknown'); assert.equal(JSON.parse(run.providerRef.externalId)[0], 'lifetime-session') }
     } finally { storage.close() }
-    if (!reopenBeforeLate) host = await createHostComposition(options)
+    host = await createHostComposition(options)
     for (const key of ['original', 'replacement']) assert.equal((await host.call('startWork', { ...request, idempotencyKey: key })).authoritative, false)
     assert.deepEqual([creates, prompts], [1, phase === 'prompt' ? 1 : 0])
   } finally { release.resolve({ sessionId: 'late-session', accepted: true }); await pending.catch(() => undefined); await host.dispose() }

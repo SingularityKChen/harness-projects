@@ -8,6 +8,7 @@ import { createSqliteStorage, type SqliteStorage } from '@harness-projects/stora
 import type { ExecutionContextDTO, WorkspaceRestoreKind, WorkspaceSetupDTO } from '@harness-projects/client'
 import { StatusPolicy, ProjectErrorCode, newWorkspaceIdForCreateIntent, projectError, type ProjectError, type ConnectorAccountId, type WorkspaceId, type WorkspacePlanningFieldMapping } from '@harness-projects/domain'
 import { preparePrivateProjectData } from './host-private-data.ts'
+import { acquireHostOwner } from './host-owner-lease.ts'
 import { closeWorkspaceSelection, readWorkspaceSelection, writeWorkspaceSelection } from './host-selection.ts'
 import { createDiagnosticLog, describeError } from './host-diagnostics.ts'
 import { createHostPlanningMapping } from './host-planning-mapping.ts'
@@ -201,7 +202,8 @@ export async function createHostComposition(options: HostCompositionOptions): Pr
   const intervalMs = options.planningIntervalMs ?? 60_000
   if (!Number.isFinite(intervalMs) || intervalMs < 60_000 || intervalMs > 2_147_483_647) throw new RangeError('Planning refresh interval is invalid')
   options.owner?.signal.throwIfAborted()
-  const prepared = await preparePrivateProjectData(options.dataPath, options.owner?.signal, options.rawProfile)
+  const prepared = await preparePrivateProjectData(options.dataPath, options.owner?.signal, options.rawProfile, acquireHostOwner)
+  const dataOwner = prepared.owner!
   const worktreesDir = path.join(prepared.directory, 'worktrees')
   const log = createDiagnosticLog(prepared.logFd)
   const diagnoseShutdown: HostComposition['diagnoseShutdown'] = (event, error) => log.write(event, error === undefined ? {} : describeError(error))
@@ -247,7 +249,8 @@ export async function createHostComposition(options: HostCompositionOptions): Pr
     return task
   }
   const retire = (assembly: Assembly): void => { if (assembly.retired) return; assembly.retired = true; assemblies.delete(assembly); assembly.lifetime.stop(); assembly.reconciler?.dispose() }
-  const stop = (): void => { stopDeadline ??= options.owner?.stop() ?? Date.now() + 1000; closed = true; watches.abort(); for (const close of streams) void close(); io?.stop(); for (const assembly of assemblies) retire(assembly) }
+  const stop = (): void => { dataOwner.stop(); stopDeadline ??= options.owner?.stop() ?? Date.now() + 1000; closed = true; watches.abort(); for (const close of streams) void close(); io?.stop(); for (const assembly of assemblies) retire(assembly) }
+  const assertDataOwner = (): void => { try { dataOwner.assertActive() } catch (error) { stop(); throw error } }
   const lease = <T>(assembly: Assembly, work: () => Promise<T>): Promise<T> => {
     const task = Promise.resolve().then(work); assembly.leases.add(task)
     void task.finally(() => assembly.leases.delete(task)).catch(() => undefined)
@@ -283,7 +286,12 @@ export async function createHostComposition(options: HostCompositionOptions): Pr
     finally {
       options.owner?.signal.removeEventListener('abort', abortStartup)
       prepared.lease?.signal.removeEventListener('abort', abortLease)
-      try { log.close() } finally { await prepared.lease?.dispose(deadline); closeWorkspaceSelection(prepared.selectionFd) }
+      try { log.close() } finally {
+        closeWorkspaceSelection(prepared.selectionFd)
+        const releasing = dataOwner.release().finally(() => prepared.lease?.dispose())
+        void releasing.catch(() => undefined)
+        if (await drainUntil([releasing], deadline)) await releasing
+      }
     }
   })()
   const abortStartup = () => { void dispose().catch((error) => diagnoseShutdown('shutdownFailed', error)) }
@@ -315,8 +323,8 @@ export async function createHostComposition(options: HostCompositionOptions): Pr
       const workspace = workspaceId === undefined ? undefined : await storage!.getWorkspace(workspaceId)
       if (workspace !== undefined && workspace.statusPolicy !== StatusPolicy.ProviderAuthoritative) throw new HostPolicyAdmissionError()
       if (closed) throw new Error('host 已关闭')
-      io ??= createPlanningLifetime(options.planningReadTimeoutMs)
-      const lifetime = createPlanningLifetime(options.planningReadTimeoutMs)
+      io ??= createPlanningLifetime(options.planningReadTimeoutMs, dataOwner.run)
+      const lifetime = createPlanningLifetime(options.planningReadTimeoutMs, dataOwner.run)
       const assembly: Assembly = { controller: undefined!, targetError: undefined!, disabled: [], lifetime, leases: new Set(), cache: new Map(developmentCache), executionMode: 'manual', workspaceId, generation: '' }
       assemblies.add(assembly)
       try {
@@ -347,7 +355,7 @@ export async function createHostComposition(options: HostCompositionOptions): Pr
         // 空数据根：不向 Core 传 storage，不写任何行；工作区的创建属于挂载写者（#127、#131）。
         const core: CoreApi = workspace === undefined ? unavailableCore('工作区尚未创建') : await composeCore({
           workspace: { id: workspace.id, name: workspace.name, statusPolicy: workspace.statusPolicy, ...mapping },
-          providers, diagnostics,
+          providers, diagnostics, pendingGitRecovery: { capture: () => dataOwner.capture(() => !closed && !assembly.retired && current === assembly) },
         })
         const controller = createController(core)
         assembly.controller = controller; assembly.targetError = core.queries.getStartWorkTargetError; assembly.disabled = disabled
@@ -548,6 +556,7 @@ export async function createHostComposition(options: HostCompositionOptions): Pr
       currentGeneration: () => current.generation,
       call: async (name, input, acknowledge) => {
         if (closed) throw new Error('host 已关闭')
+        assertDataOwner()
         const admitted = current, scope = (OPERATIONS[name] as { readonly scope?: 'host' | 'transition' }).scope
         const dispatch = (assembly: Assembly) => (acknowledge ? dispatchFor(assembly, acknowledge) : assembly.dispatch ??= dispatchFor(assembly))(assembly.controller, name, input)
         // host / transition 作用域同步捕获准入装配（切换在 handler 内串行）；其余 unary 读走准入重试。
@@ -558,6 +567,7 @@ export async function createHostComposition(options: HostCompositionOptions): Pr
       },
       watch: (signal) => {
         if (closed) throw new Error('host 已关闭')
+        assertDataOwner()
         return { [Symbol.asyncIterator]: () => {
           const combined = AbortSignal.any([signal, watches.signal])
           let frames: ReturnType<typeof streamWorkspace> | undefined, closing = false

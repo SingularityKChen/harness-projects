@@ -6,13 +6,13 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { createRequire } from 'node:module'
 import { FaultKind, fixtureProjectRef, createFakeDevelopmentProvider, createFakeDeliveryProvider, refOf } from '@harness-projects/provider-fake'
-import { defaultIdFactory } from '@harness-projects/core'
+import { defaultIdFactory, composeCore } from '@harness-projects/core'
 import { registerRepository } from '../../packages/core/src/development-route.ts'
-import { SqliteStorage } from '@harness-projects/storage-sqlite'
+import { SqliteStorage, createSqliteStorage } from '@harness-projects/storage-sqlite'
 import { WorkItemApp, DeliveryLineageSection } from '@harness-projects/ui'
 import { createHostComposition } from '../../apps/harness-plugin/src/host-composition.ts'
 import { apply } from '../../apps/harness-plugin/src/client.ts'
-import { catalogOf } from '../../apps/harness-plugin/src/host-providers.ts'
+import { catalogOf, hostStoragePolicy } from '../../apps/harness-plugin/src/host-providers.ts'
 import { installHostRemote } from '../../apps/harness-plugin/src/remote.ts'
 import { createCarrier, createConnection, loadRemoteStream } from '../fixtures/remote-stream-double.js'
 import { WORKSPACE, dump, fakePlanningEntry, mount, seed, seedWorkspace } from './fixtures/host-seed.js'
@@ -372,11 +372,11 @@ for (const denied of [false, true]) test(`real Host restart ${denied ? 'keeps fa
   assert.equal((await resumed.baseline()).entities.find((row) => row.entityId === target.entityId).content.title, target.content.title)
 })
 
-test('peer Host actual denial redaction rollback does not reveal or authorize cached Planning',async(t)=>{
+test('same Host peer actual denial redaction rollback does not reveal or authorize cached Planning',async(t)=>{
  const h=await open(t)
- const peer=await createHostComposition({dataPath:h.dataPath,workspaceId:WORKSPACE,catalog:h.catalog,resolveCredential:async()=>undefined,watchIntervalMs:60000})
+ const peer=h.host
  const installed=await installHostRemote({invocation:{peer:{id:'peer-write'}},provide:()=>()=>{},typert:{register:()=>()=>{}}},peer)
- t.after(async()=>{await installed.dispose();await peer.dispose()})
+ t.after(async()=>{await installed.dispose()})
  const target=(await installed.service.baseline()).entities.find(r=>r.content.contentKind==='work_item').entityId
  const external=()=>[h.development.state.branches.length,h.development.state.worktrees.length],before=external()
  const entered=deferred(),release=deferred();t.after(()=>release.resolve())
@@ -406,14 +406,12 @@ const within = (promise, ms, message) => new Promise((resolve, reject) => {
   promise.then((value) => { clearTimeout(timer); resolve(value) }, (error) => { clearTimeout(timer); reject(error) })
 })
 
-test('real Host return fence retries after another Host commits denial during final scope guard', async (t) => {
-  let secondHost, second
-  t.after(async () => { await second?.dispose(); await secondHost?.dispose() })
+test('real Host return fence retries after an independent SQLite writer commits denial during final scope guard', async (t) => {
   const h = await open(t, 60_000), first = h.installed
   for (const check of h.delivery.state.checks) { check.status = 'queued'; check.conclusion = undefined }
   const scope = await prepare(h)
-  secondHost = await createHostComposition({ dataPath: h.dataPath, workspaceId: WORKSPACE, catalog: h.catalog, resolveCredential: async () => undefined, watchIntervalMs: 60_000 })
-  second = await installHostRemote({ invocation: { peer: { id: 'cross-owner-second' } }, provide: () => () => {}, typert: { register: () => () => {} } }, secondHost)
+  const storage = createSqliteStorage(h.dataPath, hostStoragePolicy(h.catalog)); t.after(() => storage.close())
+  const second = await composeCore({ workspace: await storage.getWorkspace(WORKSPACE), providers: { storage, planning: h.planning, development: h.development, delivery: h.delivery } })
   const entered = deferred(), release = deferred(), original = SqliteStorage.prototype.transaction
   let owner, held = false, calls = 0
   const mock = t.mock.method(SqliteStorage.prototype, 'transaction', async function (work) {
@@ -427,8 +425,8 @@ test('real Host return fence retries after another Host commits denial during fi
   try {
     await within(entered.promise, 5000, 'final scope guard was not reached')
     h.delivery.listPipelineRuns = async () => denied()
-    const result = await second.service.refreshDeliveryFacts({ kind: 'user' }, scope.workItemId, scope.repositoryId)
-    assert.equal(result.value.applied, true)
+    const result = await second.commands.refreshDeliveryFacts({ workItemId: scope.workItemId, repositoryId: scope.repositoryId })
+    assert.equal(result.applied, true, JSON.stringify(result))
     release.resolve()
     response = await reading
   } finally {
@@ -442,12 +440,12 @@ test('real Host return fence retries after another Host commits denial during fi
 })
 
 
-test('real Hosts share operation read refusal and recover the same Delivery scope without resource creation', async t => {
+test('real Host peers share operation read refusal and recover the same Delivery scope without resource creation', async t => {
   const h = await open(t, 60_000), scope = await prepare(h), hosts = [h.service]
   const openOwner = async () => {
-    const host = await createHostComposition({ dataPath: h.dataPath, workspaceId: WORKSPACE, catalog: h.catalog, resolveCredential: async () => undefined, watchIntervalMs: 60_000 })
+    const host = h.host
     const installed = await installHostRemote({ invocation: { peer: { id: 'operation-read-owner' } }, provide: () => () => {}, typert: { register: () => () => {} } }, host)
-    t.after(async () => { await installed.dispose(); await host.dispose() }); hosts.push(installed.service); return installed.service
+    t.after(async () => { await installed.dispose() }); hosts.push(installed.service); return installed.service
   }
   const existing = await openOwner(), item = (await h.service.baseline()).entities.find(row => row.content.contentKind === 'work_item' && row.entityId !== scope.workItemId).entityId
   const repository = h.development.getRepository.bind(h.development)
