@@ -108,6 +108,7 @@ export async function hostFixture(apply, f) {
 export async function corrupt(f, kind) {
   // 偏好文件由 prepare 建立；为负向用例先放一个空文件，让 ACL/链接/类型破坏可施加。
   if (kind.includes('selection')) { try { await readFile(path.join(f.root, 'workspace-selection.json')) } catch { await writeFile(path.join(f.root, 'workspace-selection.json'), '') } }
+  if (kind.includes('owner')) { await writeFile(path.join(f.root, 'host-owner.sqlite'), ''); setAcl(path.join(f.root, 'host-owner.sqlite')) }
   if (kind === 'ancestor') return setAcl(f.ancestor, { broad: true, flags: '', rights: '0x40' })
   if (kind === 'direct-only') return setAcl(f.root, { direct: true })
   if (kind === 'null' || kind === 'callback') return setAcl(f.root, { [kind]: true })
@@ -118,11 +119,11 @@ export async function corrupt(f, kind) {
     return setAcl(location, { broad: true, flags: '', rights: 'FR' })
   }
   if (kind.startsWith('junction-')) {
-    const location = kind === 'junction-profile' ? f.profile : kind === 'junction-root' ? f.root : path.join(f.root, 'workspace-selection.json')
+    const location = kind === 'junction-profile' ? f.profile : kind === 'junction-root' ? f.root : path.join(f.root, kind === 'junction-owner' ? 'host-owner.sqlite' : 'workspace-selection.json')
     await rename(location, location + '-outside'); return symlink(location + '-outside', location, 'junction')
   }
   if (kind === 'wrong-type') { await rm(f.dataPath); return mkdir(f.dataPath) }
-  const target = kind === 'hardlink-log' ? f.log : kind === 'hardlink-sidecar' ? f.dataPath + '-journal' : kind === 'hardlink-selection' ? path.join(f.root, 'workspace-selection.json') : f.dataPath
+  const target = kind === 'hardlink-log' ? f.log : kind === 'hardlink-sidecar' ? f.dataPath + '-journal' : kind === 'hardlink-owner' ? path.join(f.root, 'host-owner.sqlite') : kind === 'hardlink-selection' ? path.join(f.root, 'workspace-selection.json') : f.dataPath
   if (kind === 'hardlink-sidecar') await writeFile(target, 'sidecar sentinel')
   await link(target, path.join(f.profile, 'outside-sentinel'))
 }

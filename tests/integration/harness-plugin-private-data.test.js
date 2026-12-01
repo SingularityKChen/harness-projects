@@ -27,7 +27,7 @@ test('Windows selection acquisition failure closes the acquired diagnostic fd an
   })
   t.mock.property(process, 'platform', 'win32'); process.env.SystemRoot = 'C:\\Windows'
   t.mock.method(childProcess, 'spawn', function () {
-    child = native.call(this, process.execPath, ['-e', "let ready=false;require('node:readline').createInterface({input:process.stdin}).on('line',line=>{if(line==='close')process.exit();if(!ready){ready=true;process.stdout.write('private-windows-v1\\r\\n')}}).on('close',()=>process.exit())"], { stdio: ['pipe', 'pipe', 'pipe'] })
+    child = native.call(this, process.execPath, ['-e', "let ready=false;require('node:readline').createInterface({input:process.stdin}).on('line',line=>{if(line==='close')process.exit();if(!ready){ready=true;process.stdout.write('private-windows-root-v1\\r\\n')}else{process.stdout.write('private-windows-v1\\r\\n')}}).on('close',()=>process.exit())"], { stdio: ['pipe', 'pipe', 'pipe'] })
     helperClosed = new Promise(resolve => child.once('close', resolve))
     const end = child.stdin.end
     t.mock.method(child.stdin, 'end', function (chunk, ...args) {

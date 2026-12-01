@@ -2,6 +2,7 @@ import childProcess from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { HostAuthorityError } from './remote.ts'
+import type { AcquireHostOwner, HostOwnerLease } from './host-owner-lease.ts'
 
 // Fixed code only: profile paths and later worktree requests travel through bounded stdin JSON.
 const PROGRAM = String.raw`
@@ -229,6 +230,10 @@ try {
     Open $location $true ($i -eq $parts.Count-1) $false $false $false $(if($i -eq $parts.Count-1){'profile'}else{'ancestor'})
   }
   $root=[IO.Path]::Combine($profilePath,'harness-projects'); Ensure $root $true 'plugin'
+  Ensure ([IO.Path]::Combine($root,'host-owner.sqlite')) $false 'owner-lock'
+  [Console]::WriteLine('private-windows-root-v1')
+  $prepare=ReadInput
+  if(@($prepare.PSObject.Properties.Name).Count -ne 1 -or $prepare.prepareData -isnot [bool] -or !$prepare.prepareData){throw 'schema'}
   $database=[IO.Path]::Combine($root,'workspace.sqlite')
   Ensure $database $false 'database'
   Ensure ([IO.Path]::Combine($root,'diagnostics.log')) $false 'log'
@@ -265,7 +270,7 @@ finally {
 const unavailable = () => new HostAuthorityError('Host project data is unavailable')
 
 /** Native metadata probes finish before Node/SQLite reopen; directory handles remain in the helper. */
-export async function prepareWindowsProjectData(profile: string, signal?: AbortSignal) {
+export async function prepareWindowsProjectData(profile: string, signal?: AbortSignal, acquireOwner?: AcquireHostOwner) {
   const startupDeadline = performance.now() + 15000
   const system = process.env.SystemRoot
   if (signal?.aborted || process.platform !== 'win32' || !system || !/^[A-Za-z]:\\[^\x00-\x1f:*?"<>|]+$/.test(system)
@@ -278,6 +283,7 @@ export async function prepareWindowsProjectData(profile: string, signal?: AbortS
   let bytes = 0, output = '', ready = false, quiescing = false, stopping = false, failed = false, disposal: Promise<void> | undefined
   let accept: (() => void) | undefined, refuse: ((error: Error) => void) | undefined
   let expected = ''
+  let owner: HostOwnerLease | undefined, admitted = false
   const closed = new Promise<void>((resolve) => child.once('close', () => {
     signal?.removeEventListener('abort', abort)
     if (!stopping) fail()
@@ -309,7 +315,7 @@ export async function prepareWindowsProjectData(profile: string, signal?: AbortS
     const line = JSON.stringify(value) + '\n'
     if (failed || stopping || quiescing || accept || requestSignal?.aborted || Buffer.byteLength(line) > 65536) { reject(unavailable()); return }
     const cancel = () => signal?.aborted ? abort() : fail()
-    const timer = setTimeout(fail, ready ? 15000 : Math.max(0, startupDeadline - performance.now()))
+    const timer = setTimeout(fail, admitted ? 15000 : Math.max(0, startupDeadline - performance.now()))
     const finish = (error?: Error) => {
       clearTimeout(timer); requestSignal?.removeEventListener('abort', cancel)
       accept = undefined; refuse = undefined
@@ -320,17 +326,25 @@ export async function prepareWindowsProjectData(profile: string, signal?: AbortS
     child.stdin.write(line)
   })
   const dispose = (deadline = Date.now() + 1000): Promise<void> => disposal ??= (async () => {
-    stopping = true; refuse?.(unavailable()); child.stdin.end('close\n')
+    stopping = true; refuse?.(unavailable())
+    try { child.stdin.end('close\n') } catch { child.kill() }
     const timer = setTimeout(() => child.kill(), Math.max(0, deadline - Date.now()))
     try { await closed } finally { clearTimeout(timer) }
   })()
   try {
-    await request({ profile }, 'private-windows-v1', signal)
+    await request({ profile }, 'private-windows-root-v1', signal)
     if (signal?.aborted || failed) throw unavailable()
     ready = true
     const directory = path.join(profile, 'harness-projects')
+    owner = await acquireOwner?.(directory, signal)
+    await request({ prepareData: true }, 'private-windows-v1', signal)
+    admitted = true
     const logFd = fs.openSync(path.join(directory, 'diagnostics.log'), fs.constants.O_WRONLY | fs.constants.O_APPEND)
-    return { directory, logFd, signal: invalidated.signal, dispose,
+    return { directory, logFd, owner, signal: invalidated.signal, dispose,
       assertDirectories: (directories: readonly string[], requestSignal?: AbortSignal) => request({ directories }, 'private-windows-added-v1', requestSignal) }
-  } catch { await dispose(); throw unavailable() }
+  } catch (error) {
+    try { await owner?.release() } catch { /* helper 仍须回收，不覆盖原准入错误。 */ }
+    await dispose()
+    throw error instanceof HostAuthorityError ? error : unavailable()
+  }
 }
