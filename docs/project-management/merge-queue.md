@@ -111,8 +111,8 @@ push 后必须回读当前 PR head/base、CI、issue 关联和 review threads。
 
 | 位置 | PR / 交付 | 当前证据与下一道门 |
 |---|---|---|
-| 1（最终版本门） | #706 / Host owner 与可撤销 proof，Refs #682 | 冻结产品 f6b7875b 的完整独立 P0–P3 矩阵无发现、四项变异 KILLED/还原、实际 Windows 普通用户与 Node24 packed、完整 verify/CI 通过；初始 APPROVE 为 6130932992。计划已在合并前归档，父任务整理文档提交并最终 push 后须重新锁 head/base、checks/threads/批准、规模与实际 closingIssuesReferences=[]；不预写 merge 成功。 |
-| 2（消费验收） | #701 / 同 key pending 精确意图与 proof 消费，Refs #682 | 接合 #706 的真实产品/接口，完成原两 P1 的修复独立复评、真实 Host 屏障与当前 head CI；不可从前置通过推导 F2 关闭。#706 合入后在真实 main 上重新接合，再执行该层版本门。 |
+| 已合入 1 | #706 / Host owner 与可撤销 proof，Refs #682 | 2026-12-01 expected-head `8d75bf73`，最终 CI `46643792381` 与当前批准 `6131101598` 后 rebase 合入 `91909be9a37dc147e94f0a18afac51c28b6f7450`；批准树等于实际 main，#682 保持 OPEN。 |
+| 2（最终版本门） | #701 / 同 key pending 精确意图与 proof 消费，Refs #682 | 两项 P1 独立技术复评通过，真实 Host/孤儿 Git 与完整 verify 成立；已接合 #706 真实 main，保留产品/测试 blob。最终 push 后按当前 head 重查 CI、批准、全部线程和 #682 AC1–AC5，方可 expected-head rebase merge；不预写成功。 |
 
 控制依据为 [Host owner 归档计划](../exec-plan/completed/2026-12-01-host-data-root-owner.md)、[#706 独立评审](../review/pr-706-mmp-review.md) 与[跨批记录](../review/2026-12-01-pr690-pr701-mmp-review.md)。仅 rebase merge；原生 stack 使用本文件既有服务端合并规则，CLI 不共享 worktree 本地 catalog 时由父任务在各 owner 检出操作 Git、用服务端 link 保持栈，不升级工具。每层最终 push 后回读，#706 文案已将 parser 误识别的否定关闭句改为 remain open，并以实际空关闭关联为准；#682/#191/#683 均保持 OPEN。
 

@@ -76,13 +76,16 @@ for (const kind of ['Fake', 'SQLite']) {
       if (step.startsWith('create')) {
         const blocked = snapshot(w); assert.equal((await start(w, 'winner')).writeState, 'pending'); assert.equal(snapshot(w), blocked)
         await w.storage.putExecutionContext({ ...before, provisioningGeneration: 2 }) // 明确后继 fixture，仍独立验证迟到 owner 的结算 fence
-      } else assert.equal((await start(w, 'winner')).writeState, 'saved')
+      } else {
+        assert.equal((await start(w, 'winner')).writeState, 'pending', '活 owner 不因租约过期被取代')
+        await w.storage.putExecutionContext({ ...before, provisioningGeneration: 2 }) // 只验证迟到结算 fence，不伪造合法退休。
+      }
       const winner = snapshot(w); gate.release.resolve(); const result = await old
       assert.equal(snapshot(w), winner, '旧 context/relations/run/attempt/revision 全快照不得改写赢家')
       if (step === 'claim') assert.deepEqual([result.writeState, result.error?.code, result.branchExternalId], ['conflict', 'conflict', undefined], '外部调用前丢失所有权不假称已有 ack')
       else { lost(result); assert.ok(result.branchExternalId, '旧调用已 ack 的分支仍在结果里') }
       assert.equal((await w.storage.getExecutionContext(w.contextId)).provisioningGeneration, 2)
-      assert.equal((await w.storage.findMutationAttempt(w.workspace.id, 'old')).state, step.startsWith('create') ? 'pending' : 'failed', '只在安全接管时结算被取代 claim；未决外部调用保留原收据')
+      assert.equal((await w.storage.findMutationAttempt(w.workspace.id, 'old')).state, 'pending', '被拒绝的活 owner 接管保留原收据')
     } finally { gate.release.resolve(); await old }
   })
 

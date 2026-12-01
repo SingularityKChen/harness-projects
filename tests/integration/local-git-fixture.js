@@ -66,16 +66,19 @@ export function controllableClock(start = FROZEN_NOW) {
 /** 租约 30 秒（`packages/core/src/start-work.ts` 的 `PROVISIONING_LEASE_MS`）再加 1 秒：`leaseExpired` 用
  *  `>=` 比较，多 1 秒让用例不依赖边界相等。改租约必须同步改这里。 */
 export const LEASE_EXPIRED_MS = 31_000
+/** 单元恢复模型：调用者明确声明旧 owner 已退休；不代表正式 Host/OS 租约证据。 */
+export const retiredPendingGitRecovery = { capture: () => ({ isCurrent: () => true }) }
 
 /** 组装一个只接本 provider 的 core 上下文：走 core 自己的 `createContext`（先 putWorkspace 再登记
  *  binding），不在这里复制组装顺序——复制会与 core 的装配契约漂移（第四轮 P2：与 SQLite 栈合在一起
  *  时会因为 binding 先于 workspace 落库而变红）。默认时钟冻结在 `FROZEN_NOW`，理由见该常量。
  *  第三参让重启类用例复用同一 storage 与 workspace（模拟「换了一套能力重新组装」），并注入可推进的时钟；
  *  三项缺省时与只传前两参完全相同：新建 storage、新 workspace、冻结时钟。 */
-export async function coreContextFor(fixture, providers = { development: providerFor(fixture) }, { storage, workspaceId, clock } = {}) {
+export async function coreContextFor(fixture, providers = { development: providerFor(fixture) }, { storage, workspaceId, clock, pendingGitRecovery } = {}) {
   const context = await createContext({
     workspace: { name: '本地 Git provider 集成测试', ...(workspaceId === undefined ? {} : { id: workspaceId }) },
     providers: { ...providers, storage: storage ?? createFakeStorage() }, policy: {}, clock: clock ?? (() => FROZEN_NOW), ids: defaultIdFactory,
+    ...(pendingGitRecovery === undefined ? {} : { pendingGitRecovery }),
   })
   assert.ok(context !== undefined, 'core 必须能从注入的 storage 组装出上下文')
   return { storage: context.storage, workspaceId: context.workspaceId, context }

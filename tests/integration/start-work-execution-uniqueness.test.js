@@ -11,7 +11,7 @@ import { createStartWork } from '@harness-projects/client'
 import { composeCore, contextIdFor, runIdFor } from '@harness-projects/core'
 import { createFakeProviders, createFakeDevelopmentProvider, createFakeExecutionProvider, createFakeStorage, exportFakeStorageState, providerFail } from '@harness-projects/provider-fake'
 import { createSqliteStorage, openDatabase } from '@harness-projects/storage-sqlite'
-import { controllableClock } from './local-git-fixture.js'
+import { controllableClock, retiredPendingGitRecovery } from './local-git-fixture.js'
 
 const root = mkdtempSync(join(tmpdir(), 'execution-uniqueness-')), handles = []; let sequence = 0
 after(() => { for (const storage of handles) try { storage.close() } catch {} rmSync(root, { recursive: true, force: true }) })
@@ -75,6 +75,7 @@ async function reopen(w) {
   // 只在原命令已经结束时关闭；活 owner 并发用 anotherCore，不能靠关闭其连接制造 fence。
   if (w.kind === 'SQLite') { const file = w.storage.location; w.storage.close(); w.storage = sqlite(file) }
   else w.storage = createFakeStorage(exportFakeStorageState(w.storage))
+  w.pendingGitRecovery = retiredPendingGitRecovery // 原命令已退出的重启模型，不给 live anotherCore 签发退休票。
   w.core = await composeCore(depsOf(w))
 }
 function onceAfterCommit(w, predicate) {
@@ -104,7 +105,7 @@ test('external ledger positive control allocates distinct runs for identical acc
 
 for (const kind of ['Fake', 'SQLite']) for (const fallback of [false, true]) {
   const label = `${kind} ${fallback ? 'fallback' : 'main'}`
-  test(`${label}: public takeover before settle fences live original and preserves complete winner snapshot`, { timeout: 10_000 }, async () => {
+  test(`${label}: live original before settle blocks a second Core without retirement proof`, { timeout: 10_000 }, async () => {
     const w = await setup(kind, fallback), gate = barrier(), transaction = w.storage.transaction.bind(w.storage)
     w.storage.transaction = async (work) => {
       const record = await w.storage.getExecutionContext(w.contextId), attempt = await receipt(w)
@@ -119,13 +120,11 @@ for (const kind of ['Fake', 'SQLite']) for (const fallback of [false, true]) {
       assert.equal((await receipt(w)).externalIntent.operation, 'createWorktree')
       w.time.advance(31_000)
       const successor = await anotherCore(w), winner = await start(w, 'winner', successor)
-      assert.equal(winner.writeState, 'saved'); assertOne(w)
-      assert.equal((await w.storage.getExecutionContext(w.contextId)).provisioningGeneration, 2, '公开命令真正推进 owner generation')
-      const saved = snapshot(w.storage)
-      gate.release(); const late = await original
-      assert.equal(snapshot(w.storage), saved, 'late owner must not change complete winner snapshot')
-      unknown(late); assert.equal(gate.hits, 1)
-      assert.equal((await receipt(w)).state, 'failed'); assertOne(w)
+      assert.equal(winner.writeState, 'pending'); assert.equal(w.ledger.length, 0)
+      assert.equal((await w.storage.getExecutionContext(w.contextId)).provisioningGeneration, 1, '无退休证明不得推进活 owner')
+      assert.equal(await receipt(w, 'winner'), undefined, '未获准调用不能占用新键')
+      gate.release(); assert.equal((await original).writeState, 'saved')
+      assert.equal(gate.hits, 1); assert.equal((await receipt(w)).state, 'saved'); assertOne(w)
     } finally { gate.release(); await original }
   })
   test(`${label}: durable intent before dispatch blocks public keys and expired second Core`, { timeout: 10_000 }, async () => {

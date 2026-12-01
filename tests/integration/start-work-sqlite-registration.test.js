@@ -20,7 +20,7 @@ import { AccessLevel, RedactionReason, newWorkspaceId } from '@harness-projects/
 import { FaultKind, createFakeProviders, exportFakeStorageState, providerFail } from '@harness-projects/provider-fake'
 import { createSqliteStorage, openDatabase } from '@harness-projects/storage-sqlite'
 
-import { LEASE_EXPIRED_MS, controllableClock, registerWorkItem } from './local-git-fixture.js'
+import { LEASE_EXPIRED_MS, controllableClock, registerWorkItem, retiredPendingGitRecovery } from './local-git-fixture.js'
 
 const dir = mkdtempSync(join(tmpdir(), 'start-work-sqlite-registration-'))
 after(() => rmSync(dir, { recursive: true, force: true }))
@@ -595,7 +595,9 @@ for (const [label, makeStorage] of ADAPTERS) {
     advance(1_000); const inFlight = await start(w.core, workItemId, 'in-flight')
     const view = await w.core.queries.getExecutionContext({ workItemId, repositoryId: REQUEST.repositoryId })
     assert.deepEqual([inFlight.writeState, inFlight.saving, inFlight.confirmed, inFlight.status, inFlight.error, delta(), view.degraded], ['pending', true, false, 'provisioning', undefined, [1, 1, 0], false], '租约内：还在途，不是 Ready，守卫不介入（命令与 Query 都不判），没有再写外部')
-    advance(LEASE_EXPIRED_MS); const resumed = await start(w.core, workItemId, 'resume')
+    // 故障调用早已 await 返回，旧 owner 已退出；仅为恢复阶段显式建模退休，不给活 owner 签票。
+    const retired = await composeCore({ workspace: { id: w.workspaceId, name: 'B-1' }, providers: { ...w.providers, storage: w.storage }, clock, pendingGitRecovery: retiredPendingGitRecovery })
+    advance(LEASE_EXPIRED_MS); const resumed = await start(retired, workItemId, 'resume')
     assert.deepEqual([resumed.writeState, resumed.status, delta()], ['saved', 'ready', [1, 1, 1]], '过期后接管续跑：没有第二份分支与工作树，run 只起一次')
   })
   for (const [status, writeState] of [['failed', 'failed'], ['provisioning', 'pending']]) test(`${label}：同 key 的 saved attempt 遇到 ${status} 的记录——连续两次重放一致、不报 Saved`, async () => {
