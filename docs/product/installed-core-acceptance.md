@@ -305,7 +305,163 @@ pnpm test:browser
 
 ### 仍开放的接受边界
 
-- **#694 / #636 的安装态人类走查未执行**：须在可用受支持已安装 Host 上完成创建/切换/重开、键盘/焦点、窄屏、明暗、错误与恢复；组合夹具或 packed 截图不能替代。工程归档不关闭这两个 issue。
+- **#694 / #636 的安装态人类走查未执行**： **Superseded by 下文「2026-11-30 安装态走查执行记录」（2026-12-01 就地标注）**：已完成部分Desktop观察，完整人类接受尚未发生。原未执行门：须在可用受支持已安装 Host 上完成创建/切换/重开、键盘/焦点、窄屏、明暗、错误与恢复；组合夹具或 packed 截图不能替代。工程归档不关闭这两个 issue。
 - **#647 的 Win11 硬件接受独立**：本机的 native Windows 用例条件跳过；CI 原生平台执行也不能替代该条款所需的真实硬件人类接受。
 - **R1（#459/#73）与看板 `Status` 接受独立**：工程验证不构成发布裁决，不推进规划状态。
 - 本批未使用真实 GitHub 业务网络；provider 场景使用已有 fake 或录制回放，不把这些证据扩大到真实网络服务表现。
+
+## 2026-11-27 多项目安装态验收包（#694 判据 5）
+
+**状态**：截至本节写入，人类走查尚未执行；#694 判据 5 与 #636 保持 OPEN。（Superseded by 下文「2026-11-30 安装态走查执行记录」：2026-11-30 已在 DSH Desktop 0.2.2-rc.5 执行走查，人类尚未给出接受。）本节只交付可重放的安装态走查包，以及 2026-11-27 SGT 实际观察到的身份、安装与前置状态；它不含任何人类接受结论，也不把 2026-11-26 的 composed/packed 工程证据移作人验。控制计划为[多项目安装态验收 ExecPlan](../exec-plan/completed/2026-11-27-multiproject-installed-acceptance.md)。
+
+### 2026-11-27 的固定 Web 0.2.0-rc.2 方案（历史）
+
+[demo-install.md](demo-install.md) 声明的受支持安装态面只有固定 Harness `0.2.0-rc.2` 的 Web profile；Desktop 与真实模型调用不在该指南的验收范围。安装件 peer 也是 `@deepseek-ai/dsh-*` `~0.2.0-rc.2`，本机 Desktop `0.2.2-rc.5` 在该范围外；其已装插件是 2026-11-12 的旧世代产物（多项目标记零命中），数据根 `workspace.sqlite` 为 `user_version=5`、`schema_migrations` 七行，而当前安装件要求单一基线账本恰好一行且 `CURRENT_SCHEMA_GENERATION=7`，会以 `version_list` 拒绝开库而不是原地升级。因此走查只用专用 scratch profile：`mktemp -d` 创建根目录，`DSH_HOME` 指向其中的 `dsh` 子目录，插件数据根为 `$DSH_HOME/profiles/web/harness-projects/`；不写、不迁移、不修复、不删除任何真实 profile 的数据库，也从不改 `PRAGMA user_version`。
+
+### 候选与产物身份（2026-11-27 SGT）
+
+Batch 1 在检出 `test/mp-installed-acceptance` 的工作树 `.worktrees/mp-installed-acceptance` 根目录重放打包与安装，观察值如下；重放命令见本节末。
+
+| 项目 | 2026-11-27 SGT 观察 |
+|---|---|
+| 插件版本 | `0.1.0-demo.1` |
+| 宿主线 | 固定 Web `0.2.0-rc.2`；peer `@deepseek-ai/dsh-*` `~0.2.0-rc.2`、`@deepseek-ai/cordis` `~4.0.4` |
+| 工具链 | Node `26.13.1`、pnpm `10.28.2`、esbuild `0.28.2`（锁文件固定） |
+| 候选源 | 工作树 HEAD `f25d887b2c4a229bceb09e21d6e1d17eaf26a60d`（本计划自身的文档提交）；基线 main `f5b731a4b695cb6cf61070cfbd1746fc05f0639d` |
+| 生产输入等价 | 相对 #697 final head `4c666811787f24a00450389e8f0a9ff80222cb1b` 的 `git diff --exit-code` 从 `f5b731a4` 与 HEAD 各验证一次，均无输出、exit 0 |
+| packed tarball | 369610 bytes；SHA-256 `7895d024321816283f362403cbcad94bf0c70e06bb2e07dab34554b92bf39d99` |
+| `package/lib/index.js` | 773521 bytes；SHA-256 `f4af403101713d25fa7d1ffa3d4e5feba6f9a7f7d8a57e3dca2127744edd62f4` |
+| `package/lib/client.js` | 820506 bytes；SHA-256 `49e36de61441e6a35c325cbbd99b388595ed7a9158279f88d3e3e33f5ab763ae` |
+| 安装件一致性 | 六件（`package.json`、`LICENSE`、`cordis.patch.yml`、`lib/index.js`、`lib/client.js`、`migrations/001_init.sql`）逐个 SHA-256 相同；tgz 解出树与安装目录 `diff -r` 零差异 |
+| 安装位置 | 临时 scratch profile：`$HP_DEMO_SCRATCH`（`mktemp -d` 生成）、`$DSH_HOME=$HP_DEMO_SCRATCH/dsh`；本记录不写本机路径 |
+| Host/runtime | `dsh --version` 输出 `0.2.0-rc.2`；宿主 stdout 出现 `[harness-projects] host ready` |
+| 前置状态（停机回读） | `user_version=7`；`ledger=1:1`；`workspaces=0`；`workspace-selection.json` 为 0 字节 |
+
+重放历史包可在独立检出中固定到仍属于 main 历史的 `f5b731a4b695cb6cf61070cfbd1746fc05f0639d`；它与表中源的生产输入等价。验证新候选则使用其实际检出并重新记录身份。
+
+重放命令（在同一检出根目录、同一 shell 会话内按顺序执行；期望值即上表的历史快照）。实际 HEAD 或未提交生产输入不同即停止本节历史重放；新产品候选须重新记录 source SHA、完整产物 SHA-256、安装件与 Host/runtime，不能沿用 `7895d024…`：
+
+```sh
+git rev-parse HEAD origin/main
+# 仅重放本节历史候选；实际构建检出和未提交生产输入必须与候选一致。
+git diff --exit-code 4c666811787f24a00450389e8f0a9ff80222cb1b HEAD -- apps packages package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.json LICENSE || exit 1
+git diff --exit-code HEAD -- apps packages package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.json LICENSE || exit 1
+test -z "$(git ls-files --others --exclude-standard -- apps packages package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.json LICENSE)" || exit 1
+pnpm install --frozen-lockfile
+pnpm --filter @harness-projects/app-harness-plugin pack:plugin
+ART=apps/harness-plugin/dist/harness-projects-app-harness-plugin-0.1.0-demo.1.tgz
+wc -c "$ART"; shasum -a 256 "$ART"
+TMP=$(mktemp -d); tar -xzf "$ART" -C "$TMP"
+wc -c "$TMP/package/lib/index.js" "$TMP/package/lib/client.js"
+shasum -a 256 "$TMP/package/lib/index.js" "$TMP/package/lib/client.js"
+export HP_DEMO_ARTIFACT="$(realpath "$ART")"
+export HP_DEMO_SCRATCH="$(mktemp -d -t hp-mp-accept)"
+export DSH_HOME="$HP_DEMO_SCRATCH/dsh"
+export DSH_TELEMETRY_DISABLED=1
+npx --yes --package @deepseek-ai/dsh@0.2.0-rc.2 dsh --version
+npx --yes --package @deepseek-ai/dsh@0.2.0-rc.2 dsh plugin --profile web add "$HP_DEMO_ARTIFACT"
+INST="$DSH_HOME/profiles/web/node_modules/@harness-projects/app-harness-plugin"
+for f in package.json LICENSE cordis.patch.yml lib/index.js lib/client.js migrations/001_init.sql; do
+  a=$(shasum -a 256 "$TMP/package/$f" | awk '{print $1}')
+  b=$(shasum -a 256 "$INST/$f" | awk '{print $1}')
+  [ "$a" = "$b" ] && echo "match $f" || echo "MISMATCH $f"
+done
+```
+
+前置状态回读在宿主进程完全退出后执行，期望 `user_version=7`、`ledger=1:1`、`workspaces=0`：
+
+```sh
+DB="$DSH_HOME/profiles/web/harness-projects/workspace.sqlite"
+/usr/bin/sqlite3 -readonly "$DB" "select 'user_version=' || (select * from pragma_user_version); select 'ledger=' || count(*) || ':' || group_concat(version, ',') from schema_migrations; select 'workspaces=' || count(*) from workspace;"
+```
+
+启动宿主按 [demo-install.md](demo-install.md) 生成 documents overlay、核对 `workspace-controller.config.documentsDirectory` 等于 scratch 的 documents 目录后运行 `dsh web --patch … --no-open --port 0`；终端给出的会话地址含访问材料，不写进本记录。首次加载在 scratch profile 内建库，并留下 0 字节的 `workspace-selection.json` 与 `diagnostics.log`，属预期观察。
+
+### 原固定 Web 的 nonce 与前后状态协议（P1–P7）
+
+P1 生成 nonce：在协调者终端运行 `openssl rand -hex 4`，输出 8 位十六进制；同时写进两个项目名 `验收A-<nonce>`、`验收B-<nonce>`。人类接受前，nonce 与项目名只存在于运行态记录，不写进本节。
+
+P2 安装：在与收到 tgz 相同的终端会话内导出 `HP_DEMO_ARTIFACT`、`HP_DEMO_SCRATCH`、`DSH_HOME`、`DSH_TELEMETRY_DISABLED`，按安装指南的固定 Web 流程 `add` 安装件；不写 HOME、不改全局工具、不使用版本豁免参数。
+
+P3 启动：按指南生成 documents overlay，dump-config 核对 `workspace-controller.config.documentsDirectory` 等于 scratch 的 documents 目录，再以 `dsh web --patch … --no-open --port 0` 启动；只在本机浏览器打开终端给出的会话地址，该地址含访问材料，不写进任何记录。
+
+P4 前置回读（停机）：退出宿主进程后，对 `$DSH_HOME/profiles/web/harness-projects/workspace.sqlite` 以 `sqlite3 -readonly` 回读 user_version、账本与 workspace 行数。2026-11-27 SGT 实际观察与期望一致；此时数据库已由首次加载建立，不是「库不存在」。
+
+P5 人类走查：人类执行 H1–H9（A1 可选），逐步给出结果；协调者不代替人类点击，也不代替人类确认视觉与焦点状态。
+
+P6 事后回读（停机）：再次退出宿主，回读同一数据库与 `workspace-selection.json`，期望 `workspaces=2`、两行名称都含本次 nonce、创建序先 A 后 B、`selection.workspaceId` 等于最后确认项目（H9 结束时为 A）的 id、`confirmedAt` 为合法 ISO-8601。若出现第三行、账本多行或 selection 指向不存在的 id，判不通过，记录失败而不修库。
+
+P7 人类接受句：人类在 #694 回复，至少包含「我已完成多项目安装态走查 H1–H9」「nonce 为 …」「tarball SHA-256 为 …」以及对未主张范围的确认；协调者逐字引用并附评论 URL。总体关闭语义见本节末。
+
+### 原固定 Web 的人类走查步骤 H1–H9
+
+**Superseded by「Desktop 后续复验协议」（2026-12-01）**：以下命令只适用于原 Web scratch profile；2026-11-30 人类改选 Desktop 后不得直接套用其终端重启与数据路径。保留原步骤作为覆盖范围，未执行项不改为通过。
+
+步骤按文档化 profile 上真实可达的控件写；每步的「未出现或不同时记录」列要求人类在异常时写下实际所见，而不是只写「不正常」。操作者、走查日期、nonce、每步结果、事后状态与接受句都尚未产生，本节不写占位结果；人类明确接受后才按 P6/P7 回填。
+
+| 步骤 | 操作（人类） | 目标观察 | 未出现或不同时记录 |
+|---|---|---|---|
+| H1 | 打开侧栏 Harness Projects，在空 profile 的创建表单输入项目名 `验收A-<nonce>`，提交。 | 进入「连接设置」页并显示「当前工作区：验收A-<nonce>」；页头有「项目」「返回工作区」；没有别的项目名混入。 | 表单结果、实际错误文案、是否留下半成品项目。 |
+| H2 | 点页头「项目」进入 Projects Home。 | Home 标题「项目」；列表恰一行 `验收A-<nonce>`，该行按钮是「返回项目」；「创建工作区」可用。 | 实际行数、按钮文案、空态或错误提示。 |
+| H3 | 点「创建工作区」，输入 `验收B-<nonce>`，提交。 | 进入「连接设置」并显示「当前工作区：验收B-<nonce>」。 | 是否复用旧草稿、实际错误、是否仍需连接规划才能创建。 |
+| H4 | 点页头「项目」回到 Home。 | 两行都在且按创建序为 A 在前、B 在后；B 行按钮「返回项目」，A 行「打开」；无行处于永久 pending。 | 实际顺序、活动行标记、pending 或错误状态。 |
+| H5 | 点 A 行「打开」切回 A。 | 项目页页头「工作区」；进「连接设置」读到「当前工作区：验收A-<nonce>」，页面与设置里不出现 `验收B-<nonce>`；再回 Home 时 A 行「返回项目」、B 行「打开」。 | 是否残留 B 的名称/上下文、切换耗时、失败提示。 |
+| H6 | 只用键盘：在 Home 用 Tab/Shift+Tab 移动焦点到行按钮并按 Enter；在项目页用 Tab 到「连接设置」按 Enter，再用 Tab 到「项目」按 Enter 回 Home；最后用键盘 Enter 打开 B。 | 每一步都有可见焦点环，Enter 激活的是当前聚焦控件，回 Home 后焦点落在合理控件（不是页面外或不可见元素）；最终活动项目为 B（Home 中 B 行「返回项目」）。 | 焦点是否可见、是否丢失、是否跳到无关控件；记录实际按键序列与结果。 |
+| H7 | 把浏览器窗口缩到内容宽约 640 CSS px（可用浏览器响应式模式设定 640）。 | Home 两行与项目页页头都不出现整页横向滚动；按钮仍可点击、行内文字不被截断到不可读。记录实际达到的宽度。 | 是否出现横向滚动、重叠、截断或不可点击；若浏览器不允许更窄，记录实际最窄宽度，不推算未测宽度。 |
+| H8 | 在终端 Ctrl+C 停止宿主，用同一 DSH_HOME、同一 `--patch` 重新启动并打开页面。 | 自动回到最后确认项目 B（显示「当前工作区：验收B-<nonce>」），Home 两行仍在，不出现空 profile 创建表单。 | 实际落地页面、恢复成空态/另一项目/报错的情况。 |
+| H9 | 停止宿主；把 `$DSH_HOME/profiles/web/harness-projects/workspace-selection.json` 覆盖为非法 JSON（单个左花括号即可）；重启。 | 落在 Home 并显示「上次打开的项目记录已损坏，请选择项目。」；两行仍在；没有静默打开任何项目。随后点 A 行「打开」，A 正常打开；再停止并重启，自动恢复 A（最后确认）。 | 实际提示文案、是否静默打开别的项目、恢复后 selection 是否可写回。 |
+| A1（可选，不计入接受句） | 在 A 的「连接设置」里输入任意 Project node ID 并提交，观察来源/凭据不可用时的提示与可重试入口。 | 有明确任务结果与恢复入口；失败不产生部分绑定。 | 实际错误分类与入口；不得输入真实 token，不连接真实来源。 |
+
+### 本轮明确不主张
+
+以下各项即使自动证据丰富，也不得写成人验接受：
+
+- **工作项行、读写隔离、执行归属**：scratch profile 不连接真实规划来源，项目里没有工作项，人验无法观察行隔离；这些由 2026-11-26 节的 composed/packed 证据覆盖，不得冒充人验。
+- **明暗主题**：安装态没有产品内主题切换入口，主题跟随 `nativeTheme.themeSource` 与 `prefers-color-scheme`；自动证据用夹具的 `?theme=` 参数。
+- **深链**：安装态插件没有 URL/route 入口。
+- **真实凭据下的 denied/offline/权限否定**：需要真实账号或撤权操作；沿用 #450/#451/#457 与 2026-11-26 节的生产组合证据。A1 若执行，只能记为「凭据/来源不可用的结构化拒绝」，不能写成权限否定。
+- **Windows11 Desktop（#647）、R1（#459/#73）、看板 `Status`**：全部独立，不因本走查通过而推进。
+
+### 关闭语义
+
+- 人类明确接受 + 本节回填（状态行改为「已执行并获人类明确接受（日期、评论 URL）」）+ 身份/前置/事后回读全部通过 → 才允许勾 #694 判据 5；是否让 PR 的 `closingIssuesReferences` 包含 #694，由人类在该次回复里明确指示，并以回读为准，不手写关闭结论。
+- 未执行、任一步未通过、或人类只给出模糊回复 → 判据 5 保持未勾，#694 与 #636 保持 OPEN，PR 用 Refs；本节写明缺哪一步，不写「已基本完成」这类第三种表述。
+- 父项 #636 的完整接受另需其八条验收组全部证据，不因 #694 关闭自动获准；#694 关闭也不等于 R1、#647 或看板 `Status` 接受。
+- 原约定“计划自身归档只在人类走查与回填完成后进行” **Superseded by 本轮文档交付边界（2026-12-01）**：本 PR 归档的是验收包和实际观察记录；未完成的人类复验、事后回读与显式接受继续由 #694 承担，归档不改变其验收结果。
+
+## 2026-11-30 安装态走查执行记录（Desktop 0.2.2-rc.5）
+
+**状态**：人类已在 DSH Desktop `0.2.2-rc.5` 上执行安装态走查（创建/配置两个项目、A→B→A 切换、重开恢复），但**尚未给出显式接受**；#694 判据 5 与 #636 保持 OPEN。走查发现 3 个后续问题（#702 切换响应、#703 规划刷新超时、#704 切换交互），按人类 2026-11-30 指示先建 issue、后续修正，修正后需在同一安装态复验。
+
+### 宿主与候选事实（2026-11-30 SGT）
+
+- 宿主：DSH Desktop `0.2.2-rc.5`（macOS arm64）；安装件 `0.1.0-demo.1`，packed tarball 369610 bytes / SHA-256 `7895d024…`，六件安装文件与 tarball 逐字节一致（`lib/index.js` `f4af4031…`、`lib/client.js` `49e36de6…` 等）；数据根为 generation 7（`user_version=7`、单行基线账本）。
+- 旧数据处置：更新前的 generation-5 数据根已归档到同目录 `database-original-generation5-20261127T175624/`（含回滚说明，未删除）；把与新库同构的工作区/连接/规划映射配置行回填进新库，旧投影未复制（会按 GitHub Project 重新同步）。
+- 工作区：`Harness-Project`（旧库恢复，406 条投影、revision 285）与 `ai-knowledge-bridge`（人类新建，733 条投影、revision 2）；`workspace-selection.json` 最后确认 `ai-knowledge-bridge`，宿主重启后恢复到该工作区（H8 重开恢复通过）。
+
+### 实际走查观察（人类执行）
+
+- 创建/配置两个项目：通过连接设置分别绑定 GitHub Projects 规划来源；Projects Home 显示两行。
+- 切换与重开：项目切换可用；最后确认项目在宿主重启后恢复。
+- 切换交互：切换入口分散在页头「项目」、Home 行「打开/返回项目」与连接设置内；当前项目缺少持久标识，切换缺少进度/成功反馈（#704）。
+- 切换耗时：切换可感知地等待。Host 的 `openWorkspace` 在 `serialize` 中先等待旧装配的 leases；规划刷新每 60 s 一轮、单轮读 deadline 30 s，切换撞上刷新时最多等待约 30 s（#702）。
+- 规划读取：重启后当前工作区显示「来源：读取不完整」，设置页显示「工作区设置未完成 … 请检查宿主中 Harness Projects 插件的启动状态后重试」「项目读取不完整」；诊断日志在 10:01:44Z–10:05:14Z 连续 `syncRoundFailed: PlanningReadTimeout`，最后一次成功 `sync_observation` 为 02:46:07Z；同一环境实测 GitHub API 0.8–1.5 s 正常（#703）。
+
+### 走查结论
+
+- 判据 5 **未通过/未接受**：核心路径可用，但 #702/#703 为 P1 可用性问题，#704 为 P2 交互改进；需修复后复验。
+- 复验要求：沿用人类所选 Desktop 安装面，按下列 Desktop 协议重跑原 H1–H9 的观察目标；仅复现 #702/#703 不构成完整复验。逐项结果、当前候选身份、支持版本前提和人类显式接受齐备后，才能按 #694 原验收决定判据 5 与关闭引用。
+- #636 父项保持 OPEN；#647、R1 与看板 `Status` 仍独立。
+
+
+### Desktop 后续复验协议
+
+2026-11-30 人类改选 DSH Desktop `0.2.2-rc.5` 并授权更新安装件；本次观察保留。该决定替代原 Web-only 执行路线，不把 `demo-install.md` 的固定 Web 支持说明扩展为任意 Desktop 版本保证。后续候选须记录实际 Desktop/runtime、source SHA、完整 tarball SHA-256 和六件安装一致性；版本不相同或包已变化时，重新核对兼容性与证据身份，不能继承旧接受。
+
+1. **停机与现场保护**：通过 Desktop 的退出操作结束宿主并核对进程已停止，按[Desktop 停机备份](../development/backup-rollback.md#desktop-与自定义-profile-的停机备份)保留数据库及 journal/WAL/SHM、匹配旧安装包、偏好和回滚说明。用宿主实际配置定位该 Desktop profile 的插件数据根；不使用 `profiles/web`、Web scratch 变量或 `Ctrl+C/--patch` 命令代替 Desktop 操作。若路径或停止状态未确认，记录未执行。
+2. **创建、导航与切换（H1–H5）**：在专用 Desktop 测试 profile 或经明确授权并已备份的 profile 执行，记录两个项目的稳定标识及本轮唯一标记、起始行数和原有状态。执行原表对应的创建/目录/确认切换观察；已有两个项目的实测不得追记为从空 profile 创建。记录切换耗时、当前项目与错误，#702/#703 未修复则仍记录失败。
+3. **焦点与窄屏（H6–H7）**：在 Desktop 面板用 Tab/Shift+Tab、Enter/Space 执行同一导航并逐项记录可见焦点、操作结果和返回焦点。直接调整 Desktop 窗口或面板到约 640 CSS px 并记录实际内容宽；无法达到时写实际最小宽度及未覆盖部分，不假称浏览器响应式模式已测试 Desktop。
+4. **重启与损坏偏好恢复（H8–H9）**：用 Desktop 退出/重开验证最后确认项目；在宿主完全停止后，备份该 Desktop 数据根的 `workspace-selection.json`，仅在上述已授权的测试现场写入非法 JSON，再重开核对 Home、损坏提示、项目保留、重新选择后的持久恢复。若无安全测试现场则标未执行，禁止在正在运行的真实 profile 直接覆盖文件。
+5. **事后回读与人类接受**：再次停机，以 `sqlite3 -readonly` 读取同一 Desktop 数据根的 generation、账本、项目标识/名称，读取同根偏好并核对最后确认项目；项目数与前置基线和本轮创建动作一致，不能把恢复的旧行算作本轮创建。逐项写“通过/未通过/未执行”、操作者及实际日期、候选 source/完整摘要、唯一标记和偏差；由人类在 #694 给出带身份和范围的显式接受。未覆盖项继续未勾，#694/#636、#647、R1 与 Planning Status 的边界不变。
+
+本 PR 交付以上协议与 2026-11-27/30 的历史观察。#694 继续承担尚未完成的人类接受；#702–#704 承担已发现的产品问题。文档归档或合并不改变这些未完成事实。

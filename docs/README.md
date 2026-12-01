@@ -31,6 +31,7 @@
 
 | 计划 | 用途 |
 |---|---|
+| [2026-11-27-multiproject-installed-acceptance](exec-plan/completed/2026-11-27-multiproject-installed-acceptance.md) | 多项目验收包及 Desktop 部分走查记录交付；完整人类复验/接受仍归 #694，#636 保持 OPEN |
 | [2026-11-27-canonical-checkout-symlink-root](exec-plan/completed/2026-11-27-canonical-checkout-symlink-root.md) | #340：canonical 检出默认根与根链接点名拒绝，含循环根诊断及回归；#338 保持独立 |
 | [2026-11-24-windows-worktree-removal](exec-plan/completed/2026-11-24-windows-worktree-removal.md) | Windows 原生工作树移除资格：`native-git` lane 内 9 条判别用例、真实 Windows 清理/拒绝/恢复证据与失败诊断修复（#681；Refs #138；test-only） |
 | [2026-11-25-multi-project-workspaces](exec-plan/completed/2026-11-25-multi-project-workspaces.md) | 多项目目录、创建切换、重开恢复与自动化资格完成；#694/#636 安装态人验仍 OPEN，R1/#647 独立 |
